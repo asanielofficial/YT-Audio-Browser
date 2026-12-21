@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(YtAudioBrowser VERSION 1.0.0 LANGUAGES CXX)
+project(YtAudioBrowser VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,14 +18,14 @@ FetchContent_Declare(clap-helpers
     GIT_TAG a380c978f429103e08afc1d17e9efbf3e3c96ee2)
 FetchContent_MakeAvailable(clap clap-helpers)
 
-set(YTB_COMMON src/entry.cpp src/plugin.cpp src/providers.cpp src/search.cpp)
+set(YTB_COMMON src/entry.cpp src/plugin.cpp src/providers.cpp src/search.cpp src/theme.cpp src/audition.cpp)
 
 if(WIN32)
     add_library(YtAudioBrowser MODULE ${YTB_COMMON}
         src/gui.cpp src/ytdlp.cpp src/proc.cpp src/http.cpp)
 
     target_link_libraries(YtAudioBrowser PRIVATE clap clap-helpers
-        user32 gdi32 comctl32 ole32 shell32 uuid winhttp advapi32)
+        user32 gdi32 comctl32 ole32 shell32 uuid winhttp advapi32 uxtheme)
 
     target_compile_definitions(YtAudioBrowser PRIVATE
         UNICODE _UNICODE NOMINMAX)

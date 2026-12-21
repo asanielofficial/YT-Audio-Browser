@@ -8,10 +8,12 @@
 
 namespace ytb {
 
+class Audition;
+
 class GtkGui {
  public:
    // `onClosed` runs on the host's main thread when the user closes the window.
-   explicit GtkGui(std::function<void()> onClosed);
+   GtkGui(Audition *audition, std::function<void()> onClosed);
    ~GtkGui();
 
    bool create();                       // builds the (hidden) window; false if no display

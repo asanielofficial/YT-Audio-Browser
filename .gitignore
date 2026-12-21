@@ -1,0 +1,8 @@
+build/
+dist/
+*.obj
+*.pdb
+*.lib
+*.exp
+.vs/
+build-linux/

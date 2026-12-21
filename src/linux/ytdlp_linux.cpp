@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -156,6 +157,15 @@ bool locateTools(Tools &out, PathStr &why) {
 }
 
 PathStr downloadDir() {
+   {
+      std::string custom = iniValue(xdgDir("XDG_CONFIG_HOME", ".config") / "YtAudioBrowser" / "settings.ini",
+                                    "Paths", "DownloadDir");
+      if (!custom.empty() && custom[0] == '/') {
+         std::error_code ec;
+         fs::create_directories(custom, ec);
+         return custom;
+      }
+   }
    fs::path music = homeDir() / "Music";
    // XDG_MUSIC_DIR from ~/.config/user-dirs.dirs, e.g.  XDG_MUSIC_DIR="$HOME/Music"
    std::ifstream in(xdgDir("XDG_CONFIG_HOME", ".config") / "user-dirs.dirs");
@@ -217,7 +227,7 @@ int searchOne(const Tools &t, const std::string &siteLabel, const std::string &t
 }
 
 int downloadAudio(const Tools &t, const std::string &url, const PathStr &format,
-                  const std::atomic<bool> &cancel, const std::function<void(double)> &onProgress,
+                  const ClipSpec &clip, const std::atomic<bool> &cancel, const std::function<void(double)> &onProgress,
                   PathStr &outPath, std::string &lastError) {
    if (t.ffmpegDir.empty()) {
       lastError = "ffmpeg not found. Install it, or run the installer to download one.";
@@ -240,7 +250,13 @@ int downloadAudio(const Tools &t, const std::string &url, const PathStr &format,
        "--playlist-items", "1",
        "-f", "bestaudio/best", "-x", "--audio-format", format,
        "--ffmpeg-location", t.ffmpegDir,
-       "-P", dir, "-o", "%(title).120B [%(id)s].%(ext)s"};
+       "-P", dir, "-o", "%(title).120B [%(id)s]" + clip.tag + ".%(ext)s"};
+   if (!clip.section.empty()) {
+      args.push_back("--download-sections");
+      args.push_back(clip.section);
+      if (clip.exact)
+         args.push_back("--force-keyframes-at-cuts");
+   }
    if (format == "mp3") {
       args.push_back("--audio-quality");
       args.push_back("0");
@@ -285,6 +301,67 @@ int downloadAudio(const Tools &t, const std::string &url, const PathStr &format,
    }
    if (outPath.empty()) {
       lastError = "Download finished but the output file was not found.";
+      return 1;
+   }
+   return 0;
+}
+
+PathStr previewDir() {
+   fs::path dir = xdgDir("XDG_CACHE_HOME", ".cache") / "YtAudioBrowser" / "preview";
+   std::error_code ec;
+   fs::create_directories(dir, ec);
+   return dir.string();
+}
+
+int previewAudio(const Tools &t, const std::string &url, double startSec, int seconds, int sampleRate,
+                 const std::atomic<bool> &cancel, PathStr &outPath, std::string &lastError) {
+   if (t.ffmpegDir.empty()) {
+      lastError = "ffmpeg not found. Install it, or run the installer to download one.";
+      return -1;
+   }
+   const std::string dir = previewDir();
+   const std::string base = "preview-" + std::to_string((long)getpid());
+   std::error_code ec;
+   for (auto &e : fs::directory_iterator(dir, ec)) // leftovers of an earlier preview from this process
+      if (e.path().filename().string().rfind(base, 0) == 0)
+         fs::remove(e.path(), ec);
+
+   char sect[64];
+   std::snprintf(sect, sizeof sect, "*%.2f-%.2f", startSec, startSec + seconds);
+   std::vector<std::string> args = {
+       "--no-playlist", "--no-warnings", "--no-colors", "--newline", "--encoding", "utf-8",
+       "--print", "after_move:FILE\t%(filepath)s", "--playlist-items", "1", "--force-overwrites",
+       "-f", "worstaudio[abr>=48]/worstaudio/bestaudio/best", "--download-sections", sect,
+       "-x", "--audio-format", "wav", "--postprocessor-args",
+       "ExtractAudio:-ar " + std::to_string(sampleRate) + " -ac 2",
+       "--ffmpeg-location", t.ffmpegDir, "-P", dir, "-o", base + ".%(ext)s"};
+   if (!t.deno.empty()) {
+      args.push_back("--js-runtimes");
+      args.push_back("deno:" + t.deno);
+   }
+   args.push_back(url);
+
+   std::string err;
+   outPath.clear();
+   int rc = runProcess(
+       t.ytdlp, args,
+       [&](const std::string &line) {
+          if (startsWith(line, "FILE\t"))
+             outPath = line.substr(5);
+          else if (startsWith(line, "ERROR:"))
+             lastError = line;
+       },
+       cancel, err);
+   if (rc == -1) {
+      lastError = err;
+      return rc;
+   }
+   if (rc != 0)
+      return rc;
+   if (outPath.empty() || !fs::exists(outPath, ec))
+      outPath = (fs::path(dir) / (base + ".wav")).string();
+   if (!fs::exists(outPath, ec)) {
+      lastError = "Preview finished but the audio file was not found.";
       return 1;
    }
    return 0;

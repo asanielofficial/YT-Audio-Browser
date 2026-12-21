@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "default": "bevel",
+  "themes": [
+    {
+      "id": "bevel",
+      "name": "Bevel",
+      "style": "bevel",
+      "light": {
+        "face": "#c0c0c0",
+        "window": "#ffffff",
+        "text": "#000000",
+        "light": "#dfdfdf",
+        "shadow": "#808080",
+        "dark": "#000000",
+        "edge": "#ffffff",
+        "border": "#808080",
+        "selection": "#000080",
+        "selectionText": "#ffffff",
+        "title1": "#000080",
+        "title2": "#1084d0",
+        "titleText": "#ffffff",
+        "wave": "#000080",
+        "buttonTop": "#c0c0c0",
+        "buttonBottom": "#c0c0c0",
+        "hover": "#c0c0c0"
+      },
+      "dark": {
+        "face": "#3c3c3c",
+        "window": "#1e1e1e",
+        "text": "#e4e4e4",
+        "light": "#4a4a4a",
+        "shadow": "#1a1a1a",
+        "dark": "#000000",
+        "edge": "#707070",
+        "border": "#707070",
+        "selection": "#2f62b5",
+        "selectionText": "#ffffff",
+        "title1": "#101850",
+        "title2": "#2a5a8a",
+        "titleText": "#ffffff",
+        "wave": "#6fb3ff",
+        "buttonTop": "#3c3c3c",
+        "buttonBottom": "#3c3c3c",
+        "hover": "#3c3c3c"
+      }
+    },
+    {
+      "id": "gel",
+      "name": "Gel",
+      "style": "gel",
+      "light": {
+        "face": "#ece9d8",
+        "window": "#ffffff",
+        "text": "#000000",
+        "light": "#f6f5ee",
+        "shadow": "#aca899",
+        "dark": "#716f64",
+        "edge": "#ffffff",
+        "border": "#7f9db9",
+        "selection": "#316ac5",
+        "selectionText": "#ffffff",
+        "title1": "#3a93ff",
+        "title2": "#0053e1",
+        "titleText": "#ffffff",
+        "wave": "#316ac5",
+        "buttonTop": "#ffffff",
+        "buttonBottom": "#e3e1d4",
+        "hover": "#f8b331"
+      },
+      "dark": {
+        "face": "#37352e",
+        "window": "#1f1e1a",
+        "text": "#ece9dc",
+        "light": "#45433a",
+        "shadow": "#1a1916",
+        "dark": "#8a8674",
+        "edge": "#5c594d",
+        "border": "#5d7391",
+        "selection": "#316ac5",
+        "selectionText": "#ffffff",
+        "title1": "#2468c4",
+        "title2": "#0a2f78",
+        "titleText": "#ffffff",
+        "wave": "#6ea8ff",
+        "buttonTop": "#56534a",
+        "buttonBottom": "#3c3a33",
+        "hover": "#c98f24"
+      }
+    },
+    {
+      "id": "glass",
+      "name": "Glass",
+      "style": "glass",
+      "light": {
+        "face": "#f0f0f0",
+        "window": "#ffffff",
+        "text": "#000000",
+        "light": "#e8e8e8",
+        "shadow": "#c8c8c8",
+        "dark": "#707070",
+        "edge": "#ffffff",
+        "border": "#abadb3",
+        "selection": "#3399ff",
+        "selectionText": "#ffffff",
+        "title1": "#d6e6f7",
+        "title2": "#a9c4e0",
+        "titleText": "#000000",
+        "wave": "#2b78c5",
+        "buttonTop": "#f3f3f3",
+        "buttonBottom": "#d2d2d2",
+        "hover": "#3c7fb1"
+      },
+      "dark": {
+        "face": "#2d2f33",
+        "window": "#1b1d20",
+        "text": "#e6e9ee",
+        "light": "#3a3d42",
+        "shadow": "#141517",
+        "dark": "#7a808a",
+        "edge": "#50545b",
+        "border": "#4d525a",
+        "selection": "#2f7fd1",
+        "selectionText": "#ffffff",
+        "title1": "#45596e",
+        "title2": "#232f3d",
+        "titleText": "#ffffff",
+        "wave": "#62b0f5",
+        "buttonTop": "#4a4e55",
+        "buttonBottom": "#33363c",
+        "hover": "#4f9fd6"
+      }
+    }
+  ],
+  "effects": {
+    "bevel": {
+      "radius": 0,
+      "titleRadius": 0,
+      "gloss": 0,
+      "innerHighlight": 0,
+      "glow": 0,
+      "titleSheen": 0,
+      "windowSheen": 0,
+      "windowGradient": 0,
+      "selectionLift": 0,
+      "selectionSink": 0,
+      "selectionOutline": 0,
+      "selectionRim": 0,
+      "selectionGloss": 0,
+      "inactiveSelection": 0.55,
+      "fieldShade": 0
+    },
+    "gel": {
+      "radius": 3,
+      "titleRadius": 7,
+      "gloss": 0.28,
+      "innerHighlight": 0.55,
+      "glow": 0.6,
+      "titleSheen": 0.18,
+      "windowSheen": 0,
+      "windowGradient": 0.03,
+      "selectionLift": 0.18,
+      "selectionSink": 0.12,
+      "selectionOutline": 0.4,
+      "selectionRim": 0.33,
+      "selectionGloss": 0,
+      "inactiveSelection": 0.55,
+      "fieldShade": 0.08
+    },
+    "glass": {
+      "radius": 3,
+      "titleRadius": 6,
+      "gloss": 0.45,
+      "innerHighlight": 0.7,
+      "glow": 0.8,
+      "titleSheen": 0.4,
+      "windowSheen": 0.22,
+      "windowGradient": 0.06,
+      "selectionLift": 0.1,
+      "selectionSink": 0.15,
+      "selectionOutline": 0.4,
+      "selectionRim": 0.32,
+      "selectionGloss": 0.27,
+      "inactiveSelection": 0.55,
+      "fieldShade": 0.08
+    }
+  },
+  "colours": [
+    {
+      "id": "teal",
+      "name": "Teal",
+      "value": "#0f7c80"
+    },
+    {
+      "id": "green",
+      "name": "Green",
+      "value": "#3a7d32"
+    },
+    {
+      "id": "purple",
+      "name": "Purple",
+      "value": "#6b3fa0"
+    },
+    {
+      "id": "red",
+      "name": "Red",
+      "value": "#b03038"
+    },
+    {
+      "id": "orange",
+      "name": "Orange",
+      "value": "#b35c00"
+    },
+    {
+      "id": "graphite",
+      "name": "Graphite",
+      "value": "#5f6368"
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 #include "plugin.h"
 
+#include "audition.h"
+
 #ifdef _WIN32
 #include "gui.h"
 #else
@@ -26,7 +28,7 @@ const clap_plugin_descriptor_t kDescriptor = {
     "https://github.com/yt-dlp/yt-dlp",
     "",
     "",
-    "1.0.0",
+    "1.1.0",
     "Search several sites with yt-dlp, download audio, drag it into your DAW.",
     kFeatures};
 
@@ -54,8 +56,16 @@ class YtAudioBrowser final : public Base {
       return true;
    }
 
+   bool activate(double sampleRate, uint32_t, uint32_t) noexcept override {
+      _audition.setSampleRate(sampleRate);
+      return true;
+   }
+
    clap_process_status process(const clap_process *p) noexcept override {
       if (p->audio_inputs_count == 0 || p->audio_outputs_count == 0)
+         return CLAP_PROCESS_CONTINUE;
+      // A preview that is playing replaces the input until it ends.
+      if (p->audio_outputs[0].data32 && _audition.render(p->audio_outputs[0].data32, p->audio_outputs[0].channel_count, p->frames_count))
          return CLAP_PROCESS_CONTINUE;
       const clap_audio_buffer_t &in = p->audio_inputs[0];
       clap_audio_buffer_t &out = p->audio_outputs[0];
@@ -86,7 +96,7 @@ class YtAudioBrowser final : public Base {
    bool guiCreate(const char *api, bool isFloating) noexcept override {
       if (!guiIsApiSupported(api, isFloating))
          return false;
-      _gui = std::make_unique<Gui>();
+      _gui = std::make_unique<Gui>(&_audition);
       return true;
    }
    void guiDestroy() noexcept override { _gui.reset(); }
@@ -97,7 +107,29 @@ class YtAudioBrowser final : public Base {
       _gui->size(*w, *h);
       return true;
    }
-   bool guiCanResize() const noexcept override { return false; }
+   bool guiCanResize() const noexcept override { return true; }
+   bool guiGetResizeHints(clap_gui_resize_hints_t *hints) noexcept override {
+      if (!hints)
+         return false;
+      hints->can_resize_horizontally = true;
+      hints->can_resize_vertically = true;
+      hints->preserve_aspect_ratio = false;
+      hints->aspect_ratio_width = 0;
+      hints->aspect_ratio_height = 0;
+      return true;
+   }
+   bool guiAdjustSize(uint32_t *w, uint32_t *h) noexcept override {
+      if (!_gui || !w || !h)
+         return false;
+      _gui->adjustSize(*w, *h);
+      return true;
+   }
+   bool guiSetSize(uint32_t w, uint32_t h) noexcept override {
+      if (!_gui)
+         return false;
+      _gui->setSize(w, h);
+      return true;
+   }
    bool guiSetParent(const clap_window *window) noexcept override {
       return _gui && window && _gui->attach(static_cast<HWND>(window->win32));
    }
@@ -115,6 +147,7 @@ class YtAudioBrowser final : public Base {
    }
 
  private:
+   Audition _audition; // declared before the GUI, which uses it
    std::unique_ptr<Gui> _gui;
 #else
    // ---- Linux: floating GTK window, pumped from the host's timer ------------
@@ -132,7 +165,7 @@ class YtAudioBrowser final : public Base {
    bool guiCreate(const char *api, bool isFloating) noexcept override {
       if (!guiIsApiSupported(api, isFloating) || !_host.canUseTimerSupport())
          return false;
-      _gui = std::make_unique<GtkGui>([this] {
+      _gui = std::make_unique<GtkGui>(&_audition, [this] {
          // The user closed the window with the window manager's button.
          if (_host.canUseGui())
             _host.guiClosed(false);
@@ -182,6 +215,7 @@ class YtAudioBrowser final : public Base {
    }
 
  private:
+   Audition _audition; // declared before the GUI, which uses it
    std::unique_ptr<GtkGui> _gui;
    clap_id _timer = CLAP_INVALID_ID;
 #endif

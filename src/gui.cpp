@@ -2,12 +2,16 @@
 
 #include "util.h"
 #include "search.h"
+#include "audition.h"
+#include "theme.h"
+#include "win_paint.h"
 #include "ytdlp.h"
 
 #include <commctrl.h>
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <uxtheme.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -26,10 +30,15 @@ namespace fs = std::filesystem;
 namespace ytb {
 namespace {
 
-constexpr int kW = 760;
-constexpr int kH = 520;
+constexpr int kW = 760; // default size, in unscaled pixels
+constexpr int kH = 556;
+constexpr int kMinW = 640;
+constexpr int kMinH = 470;
+constexpr int kMenuTheme = 7000, kMenuColour = 7100, kMenuDark = 7200, kMenuFmt = 7300;
+constexpr int kFrame = 2; // px of sunken frame around fields and lists
 constexpr int kPerSite = 8;
 constexpr UINT WM_EVT = WM_APP + 1;
+constexpr UINT_PTR kTimerPreview = 1;
 const wchar_t *kClass = L"YtAudioBrowserView";
 bool g_classRegistered = false;
 
@@ -59,10 +68,18 @@ enum Id {
    IDC_STATUS,
    IDC_FILES_LABEL,
    IDC_FILES,
+   IDC_FOLDER,
+   IDC_CLIP_START,
+   IDC_CLIP_END,
+   IDC_CLIP_EXACT,
+   IDC_CLIP_TOGGLE,
+   IDC_OPTIONS,
+   IDC_FMT_BTN,
+   IDC_PREVIEW,
 };
 
 struct Event {
-   enum Kind { EvHit, EvSearchDone, EvProgress, EvItemDone, EvDownloadDone, EvStatus } kind = EvStatus;
+   enum Kind { EvHit, EvSearchDone, EvProgress, EvItemDone, EvDownloadDone, EvStatus, EvPreviewDone } kind = EvStatus;
    unsigned gen = 0;
    Hit hit;
    std::string text;
@@ -334,6 +351,16 @@ struct Gui::Impl {
 
    HWND query = nullptr, results = nullptr, files = nullptr, status = nullptr, progress = nullptr;
    HWND btnSearch = nullptr, btnStop = nullptr, btnRefresh = nullptr, btnDownload = nullptr, fmtCombo = nullptr;
+   HWND lblFormat = nullptr, btnUpdate = nullptr, btnOpen = nullptr, btnFolder = nullptr,
+        lblFiles = nullptr, lblClip = nullptr, lblTo = nullptr, clipStart = nullptr,
+        clipEnd = nullptr, clipExact = nullptr;
+   HWND btnOptions = nullptr, btnFormat = nullptr;
+   std::vector<HWND> framed; // fields and lists that get a sunken frame painted around them
+   theme::Choice3 look;
+   theme::Palette pal = theme::resolve("bevel", false, "default");
+   HBRUSH brFace = nullptr, brWindow = nullptr;
+   bool clipOpen = false; // the Clip dropdown is expanded; only then are the times used
+   bool ready = false; // build() finished, so layout() may run
    std::vector<HWND> siteChecks;
 
    // Row <-> data mapping: every row stores a stable id in its lParam (a index
@@ -361,6 +388,10 @@ struct Gui::Impl {
    unsigned gen = 0;
    int pendingSearches = 0;
    bool downloading = false;
+   Audition *audition = nullptr;
+   bool fetchingPreview = false;
+   HWND btnPreview = nullptr;
+   std::shared_ptr<std::atomic<bool>> previewCancel = std::make_shared<std::atomic<bool>>(false);
    std::wstring lastQuery;      // last submitted search, for Refresh
    std::vector<bool> lastSites; // which site boxes were ticked for it
    std::wstring savedName; // last file saved by the running download
@@ -425,6 +456,8 @@ struct Gui::Impl {
                                thisModule(), nullptr);
       if (c && font)
          SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+      if (c && !std::wcscmp(cls, L"BUTTON"))
+         SetWindowLongPtrW(c, GWLP_USERDATA, SetWindowLongPtrW(c, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(btnProc)));
       return c;
    }
 
@@ -462,36 +495,50 @@ struct Gui::Impl {
                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
-      query = ctl(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 10, 10, 450, 26, IDC_QUERY,
-                  WS_EX_CLIENTEDGE);
+      query = ctl(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 10, 10, 450, 26, IDC_QUERY);
       SendMessageW(query, EM_SETCUEBANNER, TRUE,
                    reinterpret_cast<LPARAM>(L"Search, or paste any URL yt-dlp supports"));
       SetWindowLongPtrW(query, GWLP_USERDATA,
                         SetWindowLongPtrW(query, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(editProc)));
 
-      btnSearch = ctl(L"BUTTON", L"Search", WS_TABSTOP | BS_DEFPUSHBUTTON, 470, 10, 90, 26, IDC_SEARCH);
-      btnStop = ctl(L"BUTTON", L"Stop", WS_TABSTOP | BS_PUSHBUTTON, 568, 10, 70, 26, IDC_STOP);
-      btnRefresh = ctl(L"BUTTON", L"Refresh", WS_TABSTOP | BS_PUSHBUTTON, 646, 10, 80, 26, IDC_REFRESH);
+      btnSearch = ctl(L"BUTTON", L"Search", WS_TABSTOP | BS_OWNERDRAW, 470, 10, 90, 26, IDC_SEARCH);
+      btnStop = ctl(L"BUTTON", L"Stop", WS_TABSTOP | BS_OWNERDRAW, 568, 10, 70, 26, IDC_STOP);
+      btnRefresh = ctl(L"BUTTON", L"Refresh", WS_TABSTOP | BS_OWNERDRAW, 646, 10, 80, 26, IDC_REFRESH);
+      btnOptions = ctl(L"BUTTON", L"Options  \u25BE", WS_TABSTOP | BS_OWNERDRAW, 734, 10, 80, 26, IDC_OPTIONS);
 
       const auto &ss = sites();
       for (size_t i = 0; i < ss.size(); ++i) {
          const int col = (int)(i % 5), row = (int)(i / 5);
-         HWND c = ctl(L"BUTTON", widen(ss[i].label).c_str(), WS_TABSTOP | BS_AUTOCHECKBOX,
+         HWND c = ctl(L"BUTTON", widen(ss[i].label).c_str(), WS_TABSTOP | BS_OWNERDRAW,
                       10 + col * 112, 44 + row * 24, 110, 22, IDC_SITE0 + (int)i);
+         SetPropW(c, L"ytbCheck", reinterpret_cast<HANDLE>(1));
          SendMessageW(c, BM_SETCHECK, ss[i].defaultOn ? BST_CHECKED : BST_UNCHECKED, 0);
          siteChecks.push_back(c);
       }
 
-      ctl(L"STATIC", L"Format:", SS_LEFT, 590, 47, 50, 20, 0);
+      lblFormat = ctl(L"STATIC", L"Format:", SS_LEFT, 590, 47, 50, 20, 0);
       fmtCombo = ctl(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 645, 44, 95, 200,
                      IDC_FMT);
       for (const wchar_t *f : {L"flac", L"wav", L"mp3", L"m4a", L"opus"})
          SendMessageW(fmtCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(f));
       SendMessageW(fmtCombo, CB_SETCURSEL, 0, 0);
+      ShowWindow(fmtCombo, SW_HIDE); // keeps the value; the themed button below is what people see
+      btnFormat = ctl(L"BUTTON", L"flac  \u25BE", WS_TABSTOP | BS_OWNERDRAW, 645, 44, 95, 24, IDC_FMT_BTN);
+
+      lblClip = ctl(L"BUTTON", L"Clip  \u25B8", WS_TABSTOP | BS_OWNERDRAW, 10, 96, 95, 24,
+                    IDC_CLIP_TOGGLE);
+      clipStart = ctl(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 108, 96, 70, 24, IDC_CLIP_START);
+      SendMessageW(clipStart, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"start 1:23"));
+      lblTo = ctl(L"STATIC", L"to", SS_CENTER, 182, 101, 20, 20, 0);
+      clipEnd = ctl(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 206, 96, 70, 24, IDC_CLIP_END);
+      SendMessageW(clipEnd, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"end 1:41"));
+      clipExact = ctl(L"BUTTON", L"Exact cut", WS_TABSTOP | BS_OWNERDRAW, 288, 98, 100, 22,
+                      IDC_CLIP_EXACT);
+      SetPropW(clipExact, L"ytbCheck", reinterpret_cast<HANDLE>(1));
 
       results = ctl(L"SysListView32", L"",
                     WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS, 10, 98, 740, 204,
-                    IDC_RESULTS, WS_EX_CLIENTEDGE);
+                    IDC_RESULTS);
       SendMessageW(results, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
                    LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
       addColumn(results, 0, L"Site", 85);
@@ -499,36 +546,430 @@ struct Gui::Impl {
       addColumn(results, 2, L"Uploader", 160);
       addColumn(results, 3, L"Length", 70);
 
-      btnDownload = ctl(L"BUTTON", L"Download selected", WS_TABSTOP | BS_PUSHBUTTON, 10, 312, 130,
+      btnDownload = ctl(L"BUTTON", L"Download selected", WS_TABSTOP | BS_OWNERDRAW, 10, 312, 130,
                         28, IDC_DOWNLOAD);
-      ctl(L"BUTTON", L"Update yt-dlp", WS_TABSTOP | BS_PUSHBUTTON, 148, 312, 100, 28, IDC_UPDATE);
-      ctl(L"BUTTON", L"Open folder", WS_TABSTOP | BS_PUSHBUTTON, 256, 312, 90, 28, IDC_OPEN);
-      progress = ctl(PROGRESS_CLASSW, L"", PBS_SMOOTH, 360, 316, 390, 20, IDC_PROGRESS);
+      btnPreview = ctl(L"BUTTON", L"Preview", WS_TABSTOP | BS_OWNERDRAW, 148, 312, 110, 28, IDC_PREVIEW);
+      btnUpdate = ctl(L"BUTTON", L"Update yt-dlp", WS_TABSTOP | BS_OWNERDRAW, 148, 312, 100, 28, IDC_UPDATE);
+      btnOpen = ctl(L"BUTTON", L"Open folder", WS_TABSTOP | BS_OWNERDRAW, 256, 312, 90, 28, IDC_OPEN);
+      btnFolder = ctl(L"BUTTON", L"Folder...", WS_TABSTOP | BS_OWNERDRAW, 354, 312, 90, 28, IDC_FOLDER);
+      progress = ctl(PROGRESS_CLASSW, L"", 0, 360, 316, 390, 20, IDC_PROGRESS);
+      SetWindowTheme(progress, L"", L""); // classic blocks, coloured from the palette
       SendMessageW(progress, PBM_SETRANGE32, 0, 100);
 
       status = ctl(L"STATIC", L"Ready. Double-click a result to download it.",
                    SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX, 10, 348, 740, 20, IDC_STATUS);
 
-      ctl(L"STATIC", L"Downloads (drag a row into your DAW):", SS_LEFT, 10, 374, 740, 18,
-          IDC_FILES_LABEL);
+      lblFiles = ctl(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX, 10, 374, 740, 18,
+                     IDC_FILES_LABEL);
       files = ctl(L"SysListView32", L"",
                   WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
-                  10, 394, 740, 112, IDC_FILES, WS_EX_CLIENTEDGE);
+                  10, 394, 740, 112, IDC_FILES);
       SendMessageW(files, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
                    LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
       addColumn(files, 0, L"Name", 400);
       addColumn(files, 1, L"Modified", 150);
       addColumn(files, 2, L"Size", 90);
 
+      for (HWND e : {query, clipStart, clipEnd})
+         SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(S(4), S(4)));
+      framed = {query, clipStart, clipEnd, results, files};
+      for (HWND lv : {results, files}) {
+         SetWindowTheme(lv, L"", L""); // plain list: selection colours come from the palette
+         HWND hd = ListView_GetHeader(lv);
+         SetWindowTheme(hd, L"", L"");
+         SetWindowLongPtrW(hd, GWLP_USERDATA, SetWindowLongPtrW(hd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(headerProc)));
+      }
+      mvFramed(clipStart, 108, 96, 70, 24);
+      mvFramed(clipEnd, 206, 96, 70, 24);
+
       loadSettings();
+      applyLook();
+      syncFormatButton();
+      SetTimer(hwnd, kTimerPreview, 200, nullptr); // flips Preview/Stop when playback ends
+      setClipOpen(clipOpen, false);
       updateHeaders(false);
       updateHeaders(true);
       loadExistingFiles();
+      updateFilesLabel();
 
       Tools t;
       std::wstring why;
       if (!locateTools(t, why))
          setStatus(why);
+
+      ready = true;
+      RECT rc{};
+      GetClientRect(hwnd, &rc);
+      layout(rc.right, rc.bottom);
+   }
+
+   // ---- resizable layout ---------------------------------------------------
+   void mv(HWND c, int x, int y, int w, int h) {
+      if (c)
+         SetWindowPos(c, nullptr, S(x), S(y), S(w), S(h), SWP_NOZORDER | SWP_NOACTIVATE);
+   }
+
+   // A framed control sits kFrame px inside its slot; WM_PAINT draws the sunken edge in the gap.
+   void mvFramed(HWND c, int x, int y, int w, int h) {
+      if (c)
+         SetWindowPos(c, nullptr, S(x) + kFrame, S(y) + kFrame, S(w) - 2 * kFrame, S(h) - 2 * kFrame,
+                      SWP_NOZORDER | SWP_NOACTIVATE);
+   }
+
+   // ---- Classic Look ---------------------------------------------------------
+   static bool knownId(const std::vector<theme::Choice> &v, const std::string &id) {
+      for (auto &c : v)
+         if (c.id == id)
+            return true;
+      return false;
+   }
+
+   void applyLook() {
+      if (!knownId(theme::themes(), look.theme))
+         look.theme = "bevel";
+      if (!knownId(theme::colours(), look.colour))
+         look.colour = "default";
+      pal = theme::resolve(look.theme, look.dark, look.colour);
+      if (brFace)
+         DeleteObject(brFace);
+      if (brWindow)
+         DeleteObject(brWindow);
+      brFace = CreateSolidBrush(wpaint::cr(pal.face));
+      brWindow = CreateSolidBrush(wpaint::cr(pal.window));
+      for (HWND lv : {results, files}) {
+         ListView_SetBkColor(lv, wpaint::cr(pal.window));
+         ListView_SetTextColor(lv, wpaint::cr(pal.text));
+         ListView_SetTextBkColor(lv, wpaint::cr(pal.window));
+      }
+      SendMessageW(progress, PBM_SETBARCOLOR, 0, wpaint::cr(pal.selection));
+      SendMessageW(progress, PBM_SETBKCOLOR, 0, wpaint::cr(pal.face));
+      RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+   }
+
+   void syncFormatButton() {
+      int ci = (int)SendMessageW(fmtCombo, CB_GETCURSEL, 0, 0);
+      wchar_t fmt[16] = L"flac";
+      if (ci >= 0)
+         SendMessageW(fmtCombo, CB_GETLBTEXT, (WPARAM)ci, reinterpret_cast<LPARAM>(fmt));
+      SetWindowTextW(btnFormat, (std::wstring(fmt) + L"  \u25BE").c_str());
+   }
+
+   void formatMenu() {
+      HMENU m = CreatePopupMenu();
+      const int n = (int)SendMessageW(fmtCombo, CB_GETCOUNT, 0, 0), cur = (int)SendMessageW(fmtCombo, CB_GETCURSEL, 0, 0);
+      for (int i = 0; i < n; ++i) {
+         wchar_t t[16] = L"";
+         SendMessageW(fmtCombo, CB_GETLBTEXT, (WPARAM)i, reinterpret_cast<LPARAM>(t));
+         AppendMenuW(m, MF_STRING, kMenuFmt + i, t);
+      }
+      if (n > 0 && cur >= 0)
+         CheckMenuRadioItem(m, 0, n - 1, cur, MF_BYPOSITION);
+      RECT r{};
+      GetWindowRect(btnFormat, &r);
+      const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTALIGN, r.right, r.bottom, 0, hwnd, nullptr);
+      DestroyMenu(m);
+      if (cmd >= kMenuFmt && cmd < kMenuFmt + n) {
+         SendMessageW(fmtCombo, CB_SETCURSEL, (WPARAM)(cmd - kMenuFmt), 0);
+         syncFormatButton();
+         saveSettings();
+      }
+   }
+
+   void optionsMenu() {
+      HMENU m = CreatePopupMenu(), th = CreatePopupMenu(), co = CreatePopupMenu();
+      int sel = 0, i = 0;
+      for (auto &t : theme::themes()) {
+         AppendMenuW(th, MF_STRING, kMenuTheme + i, widen(t.name).c_str());
+         if (t.id == look.theme)
+            sel = i;
+         ++i;
+      }
+      CheckMenuRadioItem(th, 0, i - 1, sel, MF_BYPOSITION);
+      sel = 0;
+      i = 0;
+      for (auto &c : theme::colours()) {
+         AppendMenuW(co, MF_STRING, kMenuColour + i, widen(c.name).c_str());
+         if (c.id == look.colour)
+            sel = i;
+         ++i;
+      }
+      CheckMenuRadioItem(co, 0, i - 1, sel, MF_BYPOSITION);
+      AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(th), L"Theme");
+      AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(co), L"Color");
+      AppendMenuW(m, MF_STRING | (look.dark ? MF_CHECKED : 0), kMenuDark, L"Dark Mode");
+      RECT r{};
+      GetWindowRect(btnOptions, &r);
+      const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTALIGN, r.right, r.bottom, 0, hwnd, nullptr);
+      DestroyMenu(m); // also destroys the submenus
+      if (cmd >= kMenuTheme && cmd < kMenuTheme + 50)
+         look.theme = theme::themes()[(size_t)(cmd - kMenuTheme)].id;
+      else if (cmd >= kMenuColour && cmd < kMenuColour + 50)
+         look.colour = theme::colours()[(size_t)(cmd - kMenuColour)].id;
+      else if (cmd == kMenuDark)
+         look.dark = !look.dark;
+      else
+         return;
+      applyLook();
+      saveSettings();
+   }
+
+   // Owner-drawn push buttons and check boxes.
+   void drawItem(const DRAWITEMSTRUCT *di) {
+      HWND h = di->hwndItem;
+      wchar_t text[128] = L"";
+      GetWindowTextW(h, text, 128);
+      wpaint::State st;
+      st.pressed = (di->itemState & ODS_SELECTED) != 0;
+      st.disabled = (di->itemState & ODS_DISABLED) != 0;
+      st.focus = (di->itemState & ODS_FOCUS) != 0 && !(di->itemState & ODS_NOFOCUSRECT);
+      st.hot = GetPropW(h, L"ytbHot") != nullptr;
+      const bool check = GetPropW(h, L"ytbCheck") != nullptr;
+      st.checked = check && GetPropW(h, L"ytbChk") != nullptr;
+      const RECT rc{0, 0, di->rcItem.right - di->rcItem.left, di->rcItem.bottom - di->rcItem.top};
+      HDC mem = CreateCompatibleDC(di->hDC);
+      HBITMAP bmp = CreateCompatibleBitmap(di->hDC, rc.right, rc.bottom);
+      HGDIOBJ oldBmp = SelectObject(mem, bmp), oldFont = SelectObject(mem, font);
+      if (check)
+         wpaint::checkBox(mem, rc, pal, st, text, S(13), S(6));
+      else
+         wpaint::pushButton(mem, rc, pal, st, text);
+      BitBlt(di->hDC, di->rcItem.left, di->rcItem.top, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+      SelectObject(mem, oldFont);
+      SelectObject(mem, oldBmp);
+      DeleteObject(bmp);
+      DeleteDC(mem);
+   }
+
+   LRESULT listCustomDraw(NMLVCUSTOMDRAW *cd) {
+      switch (cd->nmcd.dwDrawStage) {
+      case CDDS_PREPAINT:
+         return CDRF_NOTIFYITEMDRAW;
+      case CDDS_ITEMPREPAINT: {
+         const bool sel = (ListView_GetItemState(cd->nmcd.hdr.hwndFrom, (int)cd->nmcd.dwItemSpec, LVIS_SELECTED) &
+                           LVIS_SELECTED) != 0;
+         const bool active = GetFocus() == cd->nmcd.hdr.hwndFrom;
+         const theme::SelectionLook sl = theme::selectionLook(pal, active);
+         // GDI cannot draw the gradient here, so the row gets the middle of it.
+         const uint32_t fillC = sl.hasGradient ? theme::mixColour(sl.top, sl.bottom, 0.5) : sl.top;
+         cd->clrText = wpaint::cr(sel ? (active ? pal.selectionText : pal.text) : pal.text);
+         cd->clrTextBk = wpaint::cr(sel ? fillC : pal.window);
+         return CDRF_NEWFONT;
+      }
+      }
+      return CDRF_DODEFAULT;
+   }
+
+   void paintFrames() {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(hwnd, &ps);
+      for (HWND c : framed) {
+         RECT r{};
+         GetWindowRect(c, &r);
+         MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT *>(&r), 2);
+         wpaint::sunkenFrame(dc, wpaint::deflate(r, -kFrame), pal);
+      }
+      EndPaint(hwnd, &ps);
+   }
+
+   static LRESULT CALLBACK btnProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+      WNDPROC orig = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_USERDATA));
+      const bool check = GetPropW(h, L"ytbCheck") != nullptr;
+      auto toggle = [&] {
+         if (GetPropW(h, L"ytbChk"))
+            RemovePropW(h, L"ytbChk");
+         else
+            SetPropW(h, L"ytbChk", reinterpret_cast<HANDLE>(1));
+         InvalidateRect(h, nullptr, FALSE);
+      };
+      switch (m) {
+      case WM_MOUSEMOVE:
+         if (!GetPropW(h, L"ytbHot")) {
+            SetPropW(h, L"ytbHot", reinterpret_cast<HANDLE>(1));
+            TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
+            TrackMouseEvent(&t);
+            InvalidateRect(h, nullptr, FALSE);
+         }
+         break;
+      case WM_MOUSELEAVE:
+         RemovePropW(h, L"ytbHot");
+         InvalidateRect(h, nullptr, FALSE);
+         break;
+      case BM_GETCHECK:
+         if (check)
+            return GetPropW(h, L"ytbChk") ? BST_CHECKED : BST_UNCHECKED;
+         break;
+      case BM_SETCHECK:
+         if (check) {
+            if (w == BST_CHECKED)
+               SetPropW(h, L"ytbChk", reinterpret_cast<HANDLE>(1));
+            else
+               RemovePropW(h, L"ytbChk");
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+         }
+         break;
+      case WM_LBUTTONUP:
+         if (check && GetCapture() == h) {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if (PtInRect(&rc, pt))
+               toggle(); // before the click is reported, so handlers see the new state
+         }
+         break;
+      case WM_KEYUP:
+         if (check && w == VK_SPACE && (SendMessageW(h, BM_GETSTATE, 0, 0) & BST_PUSHED))
+            toggle();
+         break;
+      case WM_NCDESTROY:
+         RemovePropW(h, L"ytbHot");
+         RemovePropW(h, L"ytbChk");
+         RemovePropW(h, L"ytbCheck");
+         break;
+      }
+      return CallWindowProcW(orig, h, m, w, l);
+   }
+
+   // Column headers are painted here so they follow the palette.
+   static LRESULT CALLBACK headerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+      WNDPROC orig = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_USERDATA));
+      if (m == WM_ERASEBKGND)
+         return 1;
+      if (m == WM_PAINT) {
+         auto *self = reinterpret_cast<Impl *>(GetWindowLongPtrW(GetParent(GetParent(h)), GWLP_USERDATA));
+         if (self) {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT cl{};
+            GetClientRect(h, &cl);
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, cl.right, cl.bottom);
+            HGDIOBJ oldBmp = SelectObject(mem, bmp), oldFont = SelectObject(mem, self->font);
+            wpaint::fill(mem, cl, self->pal.face);
+            const int n = Header_GetItemCount(h);
+            for (int i = 0; i < n; ++i) {
+               RECT r{};
+               Header_GetItemRect(h, i, &r);
+               wchar_t txt[128] = L"";
+               HDITEMW it{};
+               it.mask = HDI_TEXT;
+               it.pszText = txt;
+               it.cchTextMax = 128;
+               Header_GetItem(h, i, &it);
+               wpaint::headerCell(mem, r, self->pal, txt, false);
+            }
+            BitBlt(dc, 0, 0, cl.right, cl.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldFont);
+            SelectObject(mem, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(h, &ps);
+            return 0;
+         }
+      }
+      return CallWindowProcW(orig, h, m, w, l);
+   }
+
+   // pw/ph: client size in pixels. Everything below is in unscaled units.
+   void layout(int pw, int ph) {
+      if (!ready)
+         return;
+      const int W = std::max(kMinW, (int)(pw / scale)), H = std::max(kMinH, (int)(ph / scale));
+
+      const int optionsX = W - 10 - 80, refreshX = optionsX - 8 - 80, stopX = refreshX - 8 - 70,
+                searchX = stopX - 8 - 90;
+      mvFramed(query, 10, 10, searchX - 8 - 10, 26);
+      mv(btnSearch, searchX, 10, 90, 26);
+      mv(btnStop, stopX, 10, 70, 26);
+      mv(btnRefresh, refreshX, 10, 80, 26);
+      mv(btnOptions, optionsX, 10, 80, 26);
+
+      mv(btnFormat, W - 10 - 95, 44, 95, 24);
+      mv(lblFormat, W - 10 - 95 - 55, 47, 50, 20);
+
+      const int top = 128;                 // top of the results list
+      const int below = 8 + 28 + 8 + 20 + 6 + 18 + 4 + 10; // gaps + action row + status + label + pad
+      const int flex = std::max(160, H - top - below);
+      const int resH = std::max(80, flex * 6 / 10);
+      const int fileH = std::max(60, flex - resH);
+
+      int y = top;
+      mvFramed(results, 10, y, W - 20, resH);
+      y += resH + 8;
+      mv(btnDownload, 10, y, 130, 28);
+      mv(btnPreview, 148, y, 110, 28);
+      mv(btnUpdate, 266, y, 100, 28);
+      mv(btnOpen, 374, y, 90, 28);
+      mv(btnFolder, 472, y, 90, 28);
+      mv(progress, 570, y + 4, std::max(40, W - 10 - 570), 20);
+      y += 28 + 8;
+      mv(status, 10, y, W - 20, 20);
+      y += 20 + 6;
+      mv(lblFiles, 10, y, W - 20, 18);
+      y += 18 + 4;
+      mvFramed(files, 10, y, W - 20, fileH);
+      RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+   }
+
+   // Shows or hides the start/end fields behind the "Clip" button.
+   void setClipOpen(bool open, bool save = true) {
+      clipOpen = open;
+      SetWindowTextW(lblClip, open ? L"Clip  \u25BE" : L"Clip  \u25B8");
+      for (HWND c : {clipStart, lblTo, clipEnd, clipExact})
+         ShowWindow(c, open ? SW_SHOW : SW_HIDE);
+      if (save)
+         saveSettings();
+   }
+
+   void updateFilesLabel() {
+      SetWindowTextW(lblFiles, (L"Downloads in " + downloadDir() + L" (drag a row into your DAW):").c_str());
+   }
+
+   void reloadFiles() {
+      ListView_DeleteAllItems(files);
+      fileStore.clear();
+      loadExistingFiles();
+      updateFilesLabel();
+   }
+
+   // Stores (or, with an empty path, clears) the chosen download folder.
+   void setDownloadFolder(const std::wstring &dir) {
+      const std::wstring f = settingsPath();
+      if (f.empty())
+         return;
+      WritePrivateProfileStringW(L"Paths", L"DownloadDir", dir.empty() ? nullptr : dir.c_str(), f.c_str());
+      reloadFiles();
+      setStatus(dir.empty() ? std::wstring(L"Downloads now go to the default Music folder.")
+                            : L"Downloads now go to " + dir);
+   }
+
+   void chooseFolder() {
+      wchar_t name[MAX_PATH] = L"";
+      BROWSEINFOW bi{};
+      bi.hwndOwner = hwnd;
+      bi.pszDisplayName = name;
+      bi.lpszTitle = L"Choose where downloads are saved";
+      bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+      if (PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi)) {
+         wchar_t path[MAX_PATH] = L"";
+         if (SHGetPathFromIDListW(pidl, path) && path[0])
+            setDownloadFolder(path);
+         CoTaskMemFree(pidl);
+      }
+   }
+
+   void folderMenu() {
+      HMENU menu = CreatePopupMenu();
+      AppendMenuW(menu, MF_STRING, 1, L"Choose folder...");
+      AppendMenuW(menu, MF_STRING, 2, L"Use default folder");
+      RECT r{};
+      GetWindowRect(btnFolder, &r);
+      int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, r.left, r.bottom, 0, hwnd, nullptr);
+      DestroyMenu(menu);
+      if (cmd == 1)
+         chooseFolder();
+      else if (cmd == 2)
+         setDownloadFolder(L"");
    }
 
    void loadExistingFiles() {
@@ -713,6 +1154,17 @@ struct Gui::Impl {
          SendMessageW(fmtCombo, CB_GETLBTEXT, (WPARAM)ci, reinterpret_cast<LPARAM>(fmt));
       if (fmt[0])
          iniSet(f, L"General", L"Format", fmt);
+      iniSet(f, L"Appearance", L"Theme", widen(look.theme));
+      iniSet(f, L"Appearance", L"DarkMode", look.dark ? L"1" : L"0");
+      iniSet(f, L"Appearance", L"Colour", widen(look.colour));
+      iniSet(f, L"General", L"ClipOpen", clipOpen ? L"1" : L"0");
+      iniSet(f, L"General", L"ClipExact",
+             SendMessageW(clipExact, BM_GETCHECK, 0, 0) == BST_CHECKED ? L"1" : L"0");
+      RECT rc{};
+      if (hwnd && GetClientRect(hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+         iniSet(f, L"Window", L"Width", std::to_wstring((int)(rc.right / scale)));
+         iniSet(f, L"Window", L"Height", std::to_wstring((int)(rc.bottom / scale)));
+      }
       iniSet(f, L"General", L"ResultsSort",
              std::to_wstring(resultsSort.col) + L"," + (resultsSort.asc ? L"1" : L"0"));
       iniSet(f, L"General", L"FilesSort",
@@ -740,6 +1192,14 @@ struct Gui::Impl {
          if (idx >= 0)
             SendMessageW(fmtCombo, CB_SETCURSEL, (WPARAM)idx, 0);
       }
+      clipOpen = iniGet(f, L"General", L"ClipOpen") == L"1";
+      if (std::wstring v = iniGet(f, L"Appearance", L"Theme"); !v.empty())
+         look.theme = theme::canonicalId(narrow(v));
+      look.dark = iniGet(f, L"Appearance", L"DarkMode") == L"1";
+      if (std::wstring v = iniGet(f, L"Appearance", L"Colour"); !v.empty())
+         look.colour = narrow(v);
+      if (iniGet(f, L"General", L"ClipExact") == L"1")
+         SendMessageW(clipExact, BM_SETCHECK, BST_CHECKED, 0);
       auto readSort = [&](const wchar_t *key, SortState &st, int ncols) {
          auto v = parseInts(iniGet(f, L"General", key));
          if (v.size() == 2 && v[0] >= -1 && v[0] < ncols) {
@@ -781,6 +1241,7 @@ struct Gui::Impl {
    void stopWorkers() {
       searchCancel->store(true);
       jobCancel->store(true);
+      previewCancel->store(true);
       for (auto &w : workers)
          if (w.th.joinable())
             w.th.join();
@@ -1048,9 +1509,7 @@ struct Gui::Impl {
    // Re-runs the last search with the same sites, and re-reads the downloads
    // folder so the list matches what is on disk.
    void doRefresh() {
-      ListView_DeleteAllItems(files);
-      fileStore.clear();
-      loadExistingFiles();
+      reloadFiles();
       if (lastQuery.empty()) {
          setStatus(L"Downloads list refreshed. Run a search first to refresh results.");
          return;
@@ -1064,8 +1523,73 @@ struct Gui::Impl {
    void doStop() {
       searchCancel->store(true);
       jobCancel->store(true);
+      previewCancel->store(true);
+      if (audition)
+         audition->stop();
       pendingSearches = 0;
       setStatus(L"Stopped.");
+   }
+
+   // Audition: fetch ~30 s at low quality, then play it through the plugin's output.
+   void doPreview() {
+      if (!audition)
+         return;
+      if (fetchingPreview) {
+         previewCancel->store(true);
+         return;
+      }
+      if (audition->playing()) {
+         audition->stop();
+         updatePreviewButton();
+         return;
+      }
+      auto sel = selectedHits();
+      if (sel.empty()) {
+         setStatus(L"Select a result to preview first.");
+         return;
+      }
+      Tools t;
+      std::wstring why;
+      if (!locateTools(t, why)) {
+         setStatus(why);
+         return;
+      }
+      double start = 0;
+      int secs = 30;
+      std::string err;
+      if (clipOpen && !previewWindow(narrow(getText(clipStart)), narrow(getText(clipEnd)), start, secs, err)) {
+         setStatus(widen(err));
+         return;
+      }
+      const std::string url = hits[sel[0]].url;
+      fetchingPreview = true;
+      previewCancel = std::make_shared<std::atomic<bool>>(false);
+      auto cancel = previewCancel;
+      updatePreviewButton();
+      setStatus(L"Fetching preview: " + widen(hits[sel[0]].title));
+      const int rate = (int)audition->sampleRate();
+      spawn([this, t, cancel, url, start, secs, rate]() {
+         std::wstring wav;
+         std::string e1;
+         int rc = previewAudio(t, url, start, secs, rate, *cancel, wav, e1);
+         Event e;
+         e.kind = Event::EvPreviewDone;
+         e.ok = rc == 0;
+         e.path = wav;
+         e.text = rc == -2 || cancel->load() ? std::string("Preview cancelled.") : e1;
+         post(std::move(e));
+      });
+   }
+
+   void updatePreviewButton() {
+      if (!btnPreview)
+         return;
+      const bool busy = fetchingPreview || (audition && audition->playing());
+      const wchar_t *want = fetchingPreview ? L"Cancel preview" : busy ? L"Stop preview" : L"Preview";
+      wchar_t cur[32] = L"";
+      GetWindowTextW(btnPreview, cur, 32);
+      if (std::wcscmp(cur, want) != 0)
+         SetWindowTextW(btnPreview, want);
    }
 
    void doDownload() {
@@ -1087,6 +1611,13 @@ struct Gui::Impl {
       if (ci >= 0)
          SendMessageW(fmtCombo, CB_GETLBTEXT, (WPARAM)ci, reinterpret_cast<LPARAM>(fmt));
 
+      ClipSpec clip;
+      std::string clipErr;
+      if (clipOpen && !makeClip(narrow(getText(clipStart)), narrow(getText(clipEnd)),
+                    SendMessageW(clipExact, BM_GETCHECK, 0, 0) == BST_CHECKED, clip, clipErr)) {
+         setStatus(clipErr);
+         return;
+      }
       std::vector<std::string> urls;
       for (size_t i : sel)
          urls.push_back(hits[i].url);
@@ -1101,7 +1632,7 @@ struct Gui::Impl {
       jobCancel = std::make_shared<std::atomic<bool>>(false);
       auto cancel = jobCancel;
       // One worker, so downloads run one after another.
-      spawn([this, t, cancel, urls, format = std::wstring(fmt)]() {
+      spawn([this, t, cancel, urls, clip, format = std::wstring(fmt)]() {
          const int total = (int)urls.size();
          int saved = 0;
          bool cancelled = false;
@@ -1109,7 +1640,7 @@ struct Gui::Impl {
          for (int i = 0; i < total && !cancel->load(); ++i) {
             std::wstring path;
             std::string err;
-            int rc = downloadAudio(t, urls[(size_t)i], format, *cancel,
+            int rc = downloadAudio(t, urls[(size_t)i], format, clip, *cancel,
                                    [&](double pct) {
                                       Event e;
                                       e.kind = Event::EvProgress;
@@ -1233,6 +1764,22 @@ struct Gui::Impl {
          case Event::EvStatus:
             setStatus(e.text);
             break;
+         case Event::EvPreviewDone: {
+            fetchingPreview = false;
+            std::string perr;
+            if (e.ok && audition && audition->play(e.path, perr)) {
+               setStatus(L"Playing preview (" + std::to_wstring((int)(audition->seconds() + 0.5)) +
+                         L" s) through this track's output. The track must be running.");
+            } else {
+               setStatus(e.ok ? widen(perr) : widen(e.text.empty() ? std::string("Preview failed.") : e.text));
+            }
+            if (!e.path.empty()) {
+               std::error_code ec;
+               fs::remove(e.path, ec);
+            }
+            updatePreviewButton();
+            break;
+         }
          }
       }
    }
@@ -1242,15 +1789,44 @@ struct Gui::Impl {
       case WM_CREATE:
          build();
          return 0;
+      case WM_ERASEBKGND: {
+         RECT r{};
+         GetClientRect(hwnd, &r);
+         FillRect(reinterpret_cast<HDC>(w), &r, brFace);
+         return 1;
+      }
+      case WM_PAINT:
+         paintFrames();
+         return 0;
+      case WM_CTLCOLORSTATIC:
+         SetTextColor(reinterpret_cast<HDC>(w), wpaint::cr(pal.text));
+         SetBkColor(reinterpret_cast<HDC>(w), wpaint::cr(pal.face));
+         return reinterpret_cast<LRESULT>(brFace);
+      case WM_CTLCOLOREDIT:
+         SetTextColor(reinterpret_cast<HDC>(w), wpaint::cr(pal.text));
+         SetBkColor(reinterpret_cast<HDC>(w), wpaint::cr(pal.window));
+         return reinterpret_cast<LRESULT>(brWindow);
+      case WM_DRAWITEM:
+         if (l) {
+            drawItem(reinterpret_cast<const DRAWITEMSTRUCT *>(l));
+            return TRUE;
+         }
+         break;
       case WM_COMMAND: {
          const int id = LOWORD(w), code = HIWORD(w);
          if (code == BN_CLICKED) {
             switch (id) {
+            case IDC_OPTIONS: optionsMenu(); break;
+            case IDC_FMT_BTN: formatMenu(); break;
+            case IDC_PREVIEW: doPreview(); break;
             case IDC_SEARCH: doSearch(); break;
             case IDC_STOP: doStop(); break;
             case IDC_REFRESH: doRefresh(); break;
             case IDC_DOWNLOAD: doDownload(); break;
             case IDC_UPDATE: doUpdate(); break;
+            case IDC_FOLDER: folderMenu(); break;
+            case IDC_CLIP_EXACT: saveSettings(); break;
+            case IDC_CLIP_TOGGLE: setClipOpen(!clipOpen); break;
             case IDC_OPEN:
                ShellExecuteW(hwnd, L"open", downloadDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                break;
@@ -1266,6 +1842,8 @@ struct Gui::Impl {
       }
       case WM_NOTIFY: {
          auto *nm = reinterpret_cast<NMHDR *>(l);
+         if ((nm->idFrom == IDC_RESULTS || nm->idFrom == IDC_FILES) && nm->code == NM_CUSTOMDRAW)
+            return listCustomDraw(reinterpret_cast<NMLVCUSTOMDRAW *>(l));
          if (nm->idFrom == IDC_RESULTS && nm->code == NM_DBLCLK) {
             doDownload();
          } else if (nm->idFrom == IDC_FILES && nm->code == NM_DBLCLK) {
@@ -1322,12 +1900,27 @@ struct Gui::Impl {
       case WM_EVT:
          drain();
          return 0;
+      case WM_SIZE:
+         layout(LOWORD(l), HIWORD(l));
+         return 0;
       case WM_LBUTTONDOWN:
          SetFocus(hwnd);
          return 0;
+      case WM_TIMER:
+         if (w == kTimerPreview) {
+            updatePreviewButton();
+            return 0;
+         }
+         break;
       case WM_DESTROY:
+         KillTimer(hwnd, kTimerPreview);
          saveSettings(); // while the child controls still exist (column widths)
          stopWorkers();
+         if (brFace)
+            DeleteObject(brFace);
+         if (brWindow)
+            DeleteObject(brWindow);
+         brFace = brWindow = nullptr;
          return 0;
       }
       return DefWindowProcW(hwnd, m, w, l);
@@ -1346,13 +1939,32 @@ struct Gui::Impl {
             return false;
          g_classRegistered = true;
       }
+      int pw = 0, ph = 0;
+      initialSize(pw, ph);
       HWND h = CreateWindowExW(0, kClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0,
-                               S(kW), S(kH), parent, nullptr, thisModule(), this);
+                               pw, ph, parent, nullptr, thisModule(), this);
       return h != nullptr;
+   }
+
+   // Size in pixels: the last size the user left it at, or the default.
+   void initialSize(int &pw, int &ph) {
+      int w = kW, h = kH;
+      const std::wstring f = settingsPath();
+      if (!f.empty()) {
+         const std::wstring sw = iniGet(f, L"Window", L"Width"), sh = iniGet(f, L"Window", L"Height");
+         if (!sw.empty() && !sh.empty()) {
+            w = _wtoi(sw.c_str());
+            h = _wtoi(sh.c_str());
+         }
+      }
+      w = std::min(std::max(w, kMinW), 4000);
+      h = std::min(std::max(h, kMinH), 3000);
+      pw = S(w);
+      ph = S(h);
    }
 };
 
-Gui::Gui() : d(new Impl) {}
+Gui::Gui(Audition *audition) : d(new Impl) { d->audition = audition; }
 Gui::~Gui() = default;
 
 bool Gui::attach(HWND parent) { return d->hwnd ? false : d->create(parent); }
@@ -1365,8 +1977,32 @@ void Gui::hide() {
       ShowWindow(d->hwnd, SW_HIDE);
 }
 void Gui::size(uint32_t &w, uint32_t &h) const {
-   w = (uint32_t)d->S(kW);
-   h = (uint32_t)d->S(kH);
+   RECT rc{};
+   if (d->hwnd && GetClientRect(d->hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+      w = (uint32_t)rc.right;
+      h = (uint32_t)rc.bottom;
+      return;
+   }
+   int pw = 0, ph = 0;
+   d->initialSize(pw, ph);
+   w = (uint32_t)pw;
+   h = (uint32_t)ph;
+}
+
+void Gui::adjustSize(uint32_t &w, uint32_t &h) const {
+   w = std::max(w, (uint32_t)d->S(kMinW));
+   h = std::max(h, (uint32_t)d->S(kMinH));
+}
+
+void Gui::setSize(uint32_t w, uint32_t h) {
+   adjustSize(w, h);
+   if (d->hwnd)
+      SetWindowPos(d->hwnd, nullptr, 0, 0, (int)w, (int)h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void Gui::minSize(uint32_t &w, uint32_t &h) const {
+   w = (uint32_t)d->S(kMinW);
+   h = (uint32_t)d->S(kMinH);
 }
 
 void Gui::unregisterWindowClass() {

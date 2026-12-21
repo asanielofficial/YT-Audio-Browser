@@ -6,7 +6,7 @@ drag the files straight into your DAW.
 
 ## Download
 
-**[Get the latest release](../../releases/latest)** (currently 1.0.0).
+**[Get the latest release](../../releases/latest)** (currently 1.1.0).
 
 Pick one installer from the release page:
 
@@ -24,11 +24,11 @@ and an internet connection.
 
 Pick one from the release page:
 
-- `YtAudioBrowser-1.0.0-linux-x86_64.tar.gz`: extract it and run `./install.sh`. No root needed:
+- `YtAudioBrowser-1.1.0-linux-x86_64.tar.gz`: extract it and run `./install.sh`. No root needed:
   the plugin goes to `~/.clap` and yt-dlp, deno and (only if you have none) a static ffmpeg go to
   `~/.local/share/YtAudioBrowser`. Options: `--plugin-dir DIR`, `--tools-dir DIR`, `--no-tools`,
   `--offline-tools DIR`. Uninstall with `~/.local/share/YtAudioBrowser/uninstall.sh`.
-- `ytaudiobrowser_1.0.0_amd64.deb`: `sudo apt install ./ytaudiobrowser_1.0.0_amd64.deb` puts the
+- `ytaudiobrowser_1.1.0_amd64.deb`: `sudo apt install ./ytaudiobrowser_1.1.0_amd64.deb` puts the
   plugin in `/usr/lib/clap`; then run `ytaudiobrowser-setup` once as your own user to download the
   tools.
 
@@ -44,6 +44,10 @@ plugin slot. Downloads go to your `XDG_MUSIC_DIR` (usually `~/Music/YtAudioBrows
   supports to list or download it.
 - **Download as flac (default), wav, mp3, m4a or opus.** Select several results and they
   download one after another into `Music\YtAudioBrowser`.
+- **Clip download:** open the **Clip** dropdown, enter a start and end time (`1:23` to `1:41`) and only that section is downloaded. Tick **Exact cut** to cut on the exact time instead of the nearest keyframe (slower). Closed means the whole track.
+- **Audition before download:** select a result and press **Preview** to hear up to 30 seconds (from the clip start if one is set) at low quality, played through this plugin's own output. Press it again to stop. The track has to be running (playing, or monitoring on) for audio to come out, and while a preview plays it replaces the track's input.
+- **Your folder:** **Folder...** chooses where downloads are saved; the Downloads list follows it.
+- **Resizable window** on Windows (the size is remembered); the Linux window is resizable as it floats.
 - **Drag into your DAW** from the Downloads list, one file or many.
 - **Explorer-style lists:** Shift/Ctrl selection, Ctrl+A, Ctrl+C, Enter, Delete, right-click
   menus (Copy link, Open in browser, Open, Delete to the Recycle Bin / Trash).
@@ -51,6 +55,10 @@ plugin slot. Downloads go to your `XDG_MUSIC_DIR` (usually `~/Music/YtAudioBrows
 - **Remembers** ticked sites, format, sort orders and column widths.
 - **Refresh** re-runs the last search, **Stop** cancels, **Update yt-dlp** fixes most
   "site stopped working" problems.
+
+## Appearance
+
+The **Options** button switches the look instantly, based on the Classic Look framework: three themes (Bevel, Gel, Glass; the earlier Classic, Luna and Aero names still load), light or dark mode, and accent colours. The choice is saved in `settings.ini` under `[Appearance]` (`Theme`, `DarkMode`, `Colour`). Theme definitions live in `themes.json`; `src/theme_data.h` is generated from it with `python3 scripts/gen_theme_data.py`. The Gel and Glass gradients, gloss, glow and selection looks follow the framework's `effects`.
 
 ## Using it
 
@@ -81,7 +89,7 @@ Apps & features; your downloaded audio is kept.
 
 - Early release: built and checked against sample data, but not yet tested across DAWs or every
   site. Expect rough edges.
-- Windows: the window is embedded only and fixed size. Linux: the window floats, and the Linux
+- Windows: the window is embedded only, and whether it can be resized depends on your DAW. Linux: the window floats, and the Linux
   build has not been tried in a real DAW yet.
 - Dragging files out depends on your DAW. Some hosts do not accept a file drag from a plugin
   window, and some capture keystrokes so typing in the search box may not work. If a drag fails,
@@ -89,7 +97,7 @@ Apps & features; your downloaded audio is kept.
 - Bandcamp search reads Bandcamp's web page, so it breaks when the layout changes. If a site
   fails, the status line names it and the others keep working.
 - Internet Archive items with several files download only the first file.
-- No preview before download and no search filters beyond sorting.
+- Preview depends on your DAW calling the plugin while stopped; if you hear nothing, start playback or enable input monitoring on the track. There are no search filters beyond sorting.
 - Spotify, Apple Music and Deezer are not supported: yt-dlp cannot search them and their audio
   is DRM-protected.
 - Sites change often. If downloads start failing, press **Update yt-dlp** first.

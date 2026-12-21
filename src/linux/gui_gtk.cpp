@@ -1,7 +1,9 @@
 #include "../gui_gtk.h"
 
 #include "../search.h"
+#include "../theme.h"
 #include "../ytdlp.h"
+#include "../audition.h"
 
 #include <gdk/gdkx.h>
 #include <gtk/gtk.h>
@@ -26,6 +28,10 @@ namespace {
 
 constexpr int kPerSite = 8;
 constexpr int kDefaultSort = 100; // sort id meaning "the list's natural order"
+
+GtkCssProvider *g_css = nullptr; // one provider per process, shared by every plugin instance
+int g_cssUsers = 0;
+theme::Choice3 g_look;
 
 struct SortState {
    int col = -1; // -1 = natural order
@@ -101,8 +107,300 @@ bool isAudioExt(std::string ext) {
           ext == ".ogg" || ext == ".aac";
 }
 
+
+// Writes a 13x13 PNG glyph (no SVG loader needed) into the user cache; returns its file:// URL.
+uint32_t crc32of(const unsigned char *d, size_t n, uint32_t crc = 0) {
+   crc = ~crc;
+   for (size_t i = 0; i < n; ++i) {
+      crc ^= d[i];
+      for (int k = 0; k < 8; ++k)
+         crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+   }
+   return ~crc;
+}
+
+void putBe32(std::string &o, uint32_t v) {
+   for (int s = 24; s >= 0; s -= 8)
+      o.push_back((char)((v >> s) & 255));
+}
+
+void putChunk(std::string &o, const char *type, const std::string &body) {
+   putBe32(o, (uint32_t)body.size());
+   std::string tb = std::string(type, 4) + body;
+   o += tb;
+   putBe32(o, crc32of(reinterpret_cast<const unsigned char *>(tb.data()), tb.size()));
+}
+
+std::string encodePng(int w, int h, const std::vector<unsigned char> &rgba) {
+   std::string raw;
+   for (int y = 0; y < h; ++y) {
+      raw.push_back(0);
+      raw.append(reinterpret_cast<const char *>(&rgba[(size_t)y * w * 4]), (size_t)w * 4);
+   }
+   std::string z = "\x78\x01"; // zlib header, then stored (uncompressed) blocks
+   for (size_t pos = 0; pos < raw.size();) {
+      const size_t n = std::min<size_t>(65535, raw.size() - pos);
+      z.push_back(pos + n >= raw.size() ? 1 : 0);
+      z.push_back((char)(n & 255));
+      z.push_back((char)(n >> 8));
+      z.push_back((char)(~n & 255));
+      z.push_back((char)((~n >> 8) & 255));
+      z.append(raw, pos, n);
+      pos += n;
+   }
+   uint32_t a = 1, b = 0;
+   for (unsigned char c : raw) {
+      a = (a + c) % 65521;
+      b = (b + a) % 65521;
+   }
+   putBe32(z, (b << 16) | a);
+   std::string ihdr;
+   putBe32(ihdr, (uint32_t)w);
+   putBe32(ihdr, (uint32_t)h);
+   ihdr += std::string("\x08\x06\x00\x00\x00", 5);
+   std::string png = std::string("\x89PNG\r\n\x1a\n", 8);
+   putChunk(png, "IHDR", ihdr);
+   putChunk(png, "IDAT", z);
+   putChunk(png, "IEND", "");
+   return png;
+}
+
+double segDist(double px, double py, double ax, double ay, double bx, double by) {
+   const double dx = bx - ax, dy = by - ay;
+   double t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy);
+   t = std::max(0.0, std::min(1.0, t));
+   return std::hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+std::string writeGlyph(const char *name, uint32_t colour) {
+   const bool dot = std::strcmp(name, "dot") == 0;
+   std::vector<unsigned char> px(13 * 13 * 4, 0);
+   for (int y = 0; y < 13; ++y)
+      for (int x = 0; x < 13; ++x) {
+         const double cx = x + 0.5, cy = y + 0.5;
+         double cover;
+         if (dot)
+            cover = 2.6 + 0.5 - std::hypot(cx - 6.5, cy - 6.5);
+         else
+            cover = 0.9 + 0.5 - std::min(segDist(cx, cy, 3, 6.8, 5.4, 9.2), segDist(cx, cy, 5.4, 9.2, 10, 3.8));
+         cover = std::max(0.0, std::min(1.0, cover));
+         unsigned char *o = &px[((size_t)y * 13 + x) * 4];
+         o[0] = (unsigned char)theme::red(colour);
+         o[1] = (unsigned char)theme::green(colour);
+         o[2] = (unsigned char)theme::blue(colour);
+         o[3] = (unsigned char)std::lround(cover * 255);
+      }
+   const std::string png = encodePng(13, 13, px);
+   const std::string dir = std::string(g_get_user_cache_dir()) + "/YtAudioBrowser";
+   g_mkdir_with_parents(dir.c_str(), 0755);
+   const std::string file = dir + "/" + name + "-" + theme::cssHex(colour).substr(1) + ".png";
+   if (!g_file_set_contents(file.c_str(), png.data(), (gssize)png.size(), nullptr))
+      return "";
+   gchar *uri = g_filename_to_uri(file.c_str(), nullptr, nullptr);
+   std::string out = uri ? uri : "";
+   g_free(uri);
+   return out;
+}
+
+// The provider is installed for the whole screen (a widget-level provider only styles that one
+// widget), so each rule is scoped to descendants of our own toplevel windows and menus, which carry
+// the "ytb" class. The host's own widgets are not touched.
+std::string scopeCss(const std::string &css) {
+   std::string out;
+   size_t pos = 0;
+   while (pos < css.size()) {
+      size_t eol = css.find('\n', pos);
+      if (eol == std::string::npos)
+         eol = css.size();
+      const std::string line = css.substr(pos, eol - pos);
+      pos = eol + 1;
+      const size_t brace = line.find(" { ");
+      if (brace == std::string::npos)
+         continue;
+      std::string sels = line.substr(0, brace), scoped;
+      size_t i = 0;
+      while (i <= sels.size()) {
+         size_t j = sels.find(", ", i);
+         if (j == std::string::npos)
+            j = sels.size();
+         const std::string sel = sels.substr(i, j - i);
+         if (!scoped.empty())
+            scoped += ", ";
+         if (sel == "window" || sel == "menu")
+            scoped += sel + ".ytb";
+         else
+            scoped += "window.ytb " + sel + ", menu.ytb " + sel;
+         i = j + 2;
+      }
+      out += scoped + line.substr(brace) + "\n";
+   }
+   return out;
+}
+
+// ---- Classic Look styling -------------------------------------------------
+// Everything below reads palette tokens only (see THEMING.md); no colour literals.
+std::string buildCss(const theme::Palette &p) {
+   using theme::cssHex;
+   const std::string face = cssHex(p.face), win = cssHex(p.window), text = cssHex(p.text),
+                     light = cssHex(p.light), shadow = cssHex(p.shadow), dk = cssHex(p.dark_),
+                     edge = cssHex(p.edge), border = cssHex(p.border), sel = cssHex(p.selection),
+                     selText = cssHex(p.selectionText), hover = cssHex(p.hover),
+                     outline = cssHex(p.buttonOutline), bTop = cssHex(p.buttonTop),
+                     bBot = cssHex(p.buttonBottom);
+   const bool bevel = p.style == theme::Style::Bevel, gel = p.style == theme::Style::Gel;
+
+   const std::string raised = "inset -1px -1px " + dk + ", inset 1px 1px " + edge + ", inset -2px -2px " +
+                              shadow + ", inset 2px 2px " + light;
+   const std::string sunken = "inset -1px -1px " + edge + ", inset 1px 1px " + shadow + ", inset -2px -2px " +
+                              light + ", inset 2px 2px " + dk;
+
+   auto grad = [](const std::string &a, const std::string &b) {
+      return "linear-gradient(to bottom, " + a + ", " + b + ")";
+   };
+   const double dim = p.dark ? 0.5 : 1.0;
+   auto rgba = [](uint32_t c, double a) {
+      return "rgba(" + std::to_string(theme::red(c)) + "," + std::to_string(theme::green(c)) + "," +
+             std::to_string(theme::blue(c)) + "," + std::to_string(std::max(0.0, std::min(1.0, a))) + ")";
+   };
+   const std::string whiteA = "255,255,255";
+   auto white = [&](double a) { return "rgba(255,255,255," + std::to_string(std::max(0.0, std::min(1.0, a))) + ")"; };
+   // Gloss: a white overlay on the upper half. Gel fades out over 55% of the height, glass ends hard at 50%.
+   const std::string gloss =
+       p.gloss <= 0 ? ""
+       : gel ? "linear-gradient(to bottom, " + white(p.gloss * dim) + " 0%, rgba(255,255,255,0) 55%)"
+             : "linear-gradient(to bottom, " + white(p.gloss * dim) + " 0%, " + white(p.gloss * dim) + " 50%, rgba(255,255,255,0) 50%)";
+   auto withGloss = [&](const std::string &g) { return gloss.empty() ? g : gloss + ", " + g; };
+   const std::string hiLine = p.innerHighlight > 0 ? "inset 0 1px 0 " + white(p.innerHighlight * dim) : "";
+   std::string normal, pressed, hovered;
+   if (bevel) {
+      normal = pressed = hovered = "none";
+   } else {
+      if (gel)
+         normal = grad(bTop, bBot);
+      else
+         normal = "linear-gradient(to bottom, " + bTop + " 0%, " + cssHex(theme::darker(p.buttonTop, 0.03)) +
+                  " 48%, " + cssHex(theme::brighter(p.buttonBottom, 0.05)) + " 52%, " + bBot + " 100%)";
+      pressed = grad(cssHex(theme::darker(p.buttonBottom, 0.08)), cssHex(theme::darker(p.buttonTop, 0.08)));
+      hovered = gel ? normal : grad(cssHex(p.hoverTop), cssHex(p.hoverBottom));
+      normal = withGloss(normal);
+      hovered = withGloss(hovered);
+      pressed = "linear-gradient(to bottom, rgba(255,255,255," + std::to_string(p.gloss * 0.3 * dim) + ") 0%, rgba(255,255,255,0) 50%), " + pressed;
+   }
+
+   std::string c;
+   auto add = [&](const std::string &x) { c += x + "\n"; };
+
+   add("window, menu { background-color: " + face + "; color: " + text + "; font-size: 13px; }");
+   if (p.windowGradient > 0 || p.windowSheen > 0) {
+      std::string layers;
+      if (p.windowSheen > 0)
+         layers = "linear-gradient(135deg, " + white(p.windowSheen * dim) + " 0%, rgba(255,255,255,0) 38%), ";
+      layers += "linear-gradient(to bottom, " + cssHex(theme::brighter(p.face, p.windowGradient)) + " 0%, " + face + " 60%)";
+      add("window { background-image: " + layers + "; }");
+   }
+   add("label { color: " + text + "; }");
+   add("label:disabled { opacity: 0.5; }");
+   add("selection { background-color: " + sel + "; color: " + selText + "; }");
+
+   // Raised surfaces: buttons and table headers
+   const std::string btnSel = "button, treeview header button";
+   add(btnSel + " { background-image: " + (bevel ? "none" : normal) + "; background-color: " + face +
+       "; color: " + text + "; text-shadow: none; -gtk-icon-shadow: none; margin: 0; padding: 4px 14px;"
+       " min-height: 16px; min-width: 0; border-radius: " + (bevel ? "0" : "3px") + "; border: " +
+       (bevel ? "none" : "1px solid " + outline) + "; box-shadow: " + (bevel ? raised : hiLine.empty() ? "none" : hiLine) + "; }");
+   add("treeview header button { padding: 3px 6px; border-radius: 0; " +
+       std::string(bevel ? "" : "border: 1px solid " + shadow + ";") + " }");
+   if (bevel) {
+      add("button:active, button:checked { box-shadow: " + sunken + "; }");
+   } else {
+      const std::string glow = "0 0 6px " + rgba(p.hover, p.glow);
+      add("button:hover { " + std::string(gel ? "box-shadow: " + (hiLine.empty() ? "" : hiLine + ", ") + "inset 0 0 0 2px " + hover + ", " + glow + ";"
+                                              : "border-color: " + hover + "; background-image: " + hovered + "; box-shadow: " +
+                                                    (hiLine.empty() ? "" : hiLine + ", ") + glow + ";") + " }");
+      add("button:active, button:checked { background-image: " + pressed + "; box-shadow: none; }");
+      add("treeview header button:hover { border-color: " + shadow + "; box-shadow: none; }");
+   }
+   add("button:disabled { opacity: 0.5; }");
+   add("combobox button, button.combo { padding: 2px 8px; min-height: 18px; }");
+   add("combobox arrow, button.combo arrow { color: " + text + "; min-width: 12px; min-height: 12px; }");
+
+   // Sunken surfaces: fields
+   add("entry, spinbutton { background-image: none; background-color: " + win + "; color: " + text +
+       "; caret-color: " + text + "; border-radius: 0; padding: 4px; min-height: 16px; border: " +
+       (bevel ? "none" : "1px solid " + border) + "; box-shadow: " +
+       (bevel ? sunken : "inset 0 6px 6px -6px " + rgba(0, theme::fieldShadeOf(p))) + "; }");
+   add("entry selection { background-color: " + sel + "; color: " + selText + "; }");
+
+   // Check boxes
+   add("check, radio { background-image: none; background-color: " + win + "; color: " + text +
+       "; min-width: 13px; min-height: 13px; margin-right: 4px; -gtk-icon-shadow: none; border-radius: " +
+       "0; border: " + (bevel ? "none" : "1px solid " + border) + "; box-shadow: " + (bevel ? sunken : "none") + "; }");
+   // Ticks are small SVG files in the text colour (written to the cache folder), so they do not
+   // depend on an icon theme.
+   const std::string tickUrl = writeGlyph("tick", bevel ? p.text : theme::darker(p.selection, 0.3));
+   const std::string dotUrl = writeGlyph("dot", bevel ? p.text : theme::darker(p.selection, 0.3));
+   add("check:checked { -gtk-icon-source: none; background-repeat: no-repeat; background-position: center; "
+       "background-image: url(\"" + tickUrl + "\"); }");
+   add("radio { border-radius: 100%; }");
+   add("radio:checked { -gtk-icon-source: none; background-repeat: no-repeat; background-position: center; "
+       "background-image: url(\"" + dotUrl + "\"); }");
+   add("checkbutton label, expander title label { color: " + text + "; }");
+   add("expander arrow, expander title arrow { color: " + text + "; }");
+
+   // Lists
+   add("treeview.view, treeview.view.cell { background-color: " + win + "; color: " + text + "; }");
+   {
+      const theme::SelectionLook sl = theme::selectionLook(p, true);
+      std::string bg = sl.hasGradient ? grad(cssHex(sl.top), cssHex(sl.bottom)) : "none";
+      if (p.selectionGloss > 0)
+         bg = "linear-gradient(to bottom, " + white(sl.glossAlpha) + " 0%, " + white(sl.glossAlpha) + " 50%, rgba(255,255,255,0) 50%), " +
+              (bg == "none" ? grad(sel, sel) : bg);
+      add("treeview.view:selected, treeview.view:selected:focus, treeview.view.cell:selected { background-color: " +
+          sel + "; background-image: " + bg + "; color: " + selText + "; }");
+      const theme::SelectionLook il = theme::selectionLook(p, false);
+      add("treeview.view:selected:backdrop, treeview.view.cell:selected:backdrop { background-color: " + cssHex(il.top) +
+          "; background-image: " + (il.hasGradient ? grad(cssHex(il.top), cssHex(il.bottom)) : "none") + "; color: " + text + "; }");
+   }
+   add("treeview.view.rubberband { background-color: " + cssHex(theme::mixColour(p.selection, p.window, 0.7)) +
+       "; border: 1px solid " + sel + "; }");
+   add("scrolledwindow, scrolledwindow.frame { border-radius: 0; border-width: " + std::string(bevel ? "2px" : "1px") +
+       "; border-style: solid; border-color: " + (bevel ? shadow + " " + edge + " " + edge + " " + shadow : border) + "; }");
+   add("scrolledwindow overshoot, scrolledwindow undershoot { background-image: none; background-color: transparent; }");
+
+   // Scroll bars
+   add("scrollbar, scrollbar trough { background-color: " + light + "; background-image: none; border: none; "
+       "border-radius: 0; box-shadow: none; }");
+   add("scrollbar slider { min-width: 16px; min-height: 16px; margin: 0; background-image: " +
+       (bevel ? "none" : normal) + "; background-color: " + face + "; border-radius: " + (bevel ? "0" : "3px") +
+       "; border: " + (bevel ? "none" : "1px solid " + outline) + "; box-shadow: " + (bevel ? raised : "none") + "; }");
+   add("scrollbar slider:hover, scrollbar slider:active { background-color: " + face + "; }");
+
+   // Progress: sunken trough with 8 px blocks 2 px apart
+   add("progressbar trough { background-image: none; background-color: " + face + "; border-radius: 0; "
+       "min-height: 18px; border: " + (bevel ? "none" : "1px solid " + border) + "; box-shadow: " +
+       (bevel ? sunken : "none") + "; }");
+   add("progressbar progress { background-color: transparent; background-image: repeating-linear-gradient("
+       "to right, " + sel + " 0px, " + sel + " 8px, " + face + " 8px, " + face + " 10px); border: none; "
+       "border-radius: 0; min-height: 12px; margin: 3px; box-shadow: none; }");
+
+   // Menus
+   const std::string menuBg = bevel ? face : win;
+   add("menu { background-color: " + menuBg + "; color: " + text + "; border-radius: 0; border: 1px solid " +
+       (bevel ? dk : shadow) + "; padding: 2px; }");
+   add("menuitem { background-color: transparent; color: " + text + "; padding: 3px 14px; min-height: 16px; }");
+   add("menuitem label, menuitem accelerator { color: " + text + "; }");
+   add("menuitem:hover, menuitem:selected { background-color: " + sel + "; color: " + selText + "; }");
+   add("menuitem:hover label, menuitem:selected label, menuitem:hover accelerator, menuitem:hover arrow { color: " +
+       selText + "; }");
+   add("separator, menuitem separator { background-color: " + shadow + "; min-height: 1px; }");
+
+   // Keyboard focus (not defined by the recipes): a dotted outline in the text colour
+   add("button:focus, check:focus { outline: 1px dotted " + text + "; outline-offset: -4px; }");
+   return scopeCss(c);
+}
+
 struct Event {
-   enum Kind { EvHit, EvSearchDone, EvProgress, EvItemDone, EvDownloadDone, EvStatus } kind;
+   enum Kind { EvHit, EvSearchDone, EvProgress, EvItemDone, EvDownloadDone, EvStatus, EvPreviewDone } kind;
    unsigned gen = 0;
    Hit hit;
    bool ok = false;
@@ -131,7 +429,11 @@ struct GtkGui::Impl {
    std::function<void()> onClosed;
    GtkWidget *win = nullptr, *query = nullptr, *btnSearch = nullptr, *btnStop = nullptr,
              *btnRefresh = nullptr, *btnDownload = nullptr, *fmtCombo = nullptr, *progress = nullptr,
-             *status = nullptr, *resultsView = nullptr, *filesView = nullptr;
+             *status = nullptr, *resultsView = nullptr, *filesView = nullptr, *clipStart = nullptr,
+             *clipEnd = nullptr, *clipExact = nullptr, *clipBox = nullptr, *btnFolder = nullptr, *filesLabel = nullptr,
+             *btnOptions = nullptr;
+   theme::Choice3 &look = g_look;
+   bool usesCss = false;
    GtkListStore *resultsStore = nullptr, *filesStore = nullptr;
    std::vector<GtkWidget *> siteChecks;
    std::vector<GtkTreeViewColumn *> resCols, fileCols;
@@ -145,6 +447,10 @@ struct GtkGui::Impl {
    int pendingSearches = 0;
    unsigned gen = 0;
    bool downloading = false;
+   Audition *audition = nullptr;
+   bool fetchingPreview = false;
+   GtkWidget *btnPreview = nullptr;
+   std::shared_ptr<std::atomic<bool>> previewCancel = std::make_shared<std::atomic<bool>>(false);
    bool loadingSettings = false;
    std::shared_ptr<std::atomic<bool>> searchCancel = std::make_shared<std::atomic<bool>>(false);
    std::shared_ptr<std::atomic<bool>> jobCancel = std::make_shared<std::atomic<bool>>(false);
@@ -187,6 +493,7 @@ struct GtkGui::Impl {
    void stopWorkers() {
       searchCancel->store(true);
       jobCancel->store(true);
+      previewCancel->store(true);
       for (auto &w : workers)
          if (w.th.joinable())
             w.th.join();
@@ -250,6 +557,13 @@ struct GtkGui::Impl {
              kf, "Sites", ss[i].label,
              gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(siteChecks[i])) ? "1" : "0");
       g_key_file_set_string(kf, "General", "Format", currentFormat().c_str());
+      g_key_file_set_string(kf, "Appearance", "Theme", look.theme.c_str());
+      g_key_file_set_string(kf, "Appearance", "DarkMode", look.dark ? "1" : "0");
+      g_key_file_set_string(kf, "Appearance", "Colour", look.colour.c_str());
+      g_key_file_set_string(kf, "General", "ClipOpen",
+                            gtk_expander_get_expanded(GTK_EXPANDER(clipBox)) ? "1" : "0");
+      g_key_file_set_string(kf, "General", "ClipExact",
+                            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(clipExact)) ? "1" : "0");
       g_key_file_set_string(kf, "General", "ResultsSort",
                             (std::to_string(resultsSort.col) + "," + (resultsSort.asc ? "1" : "0")).c_str());
       g_key_file_set_string(kf, "General", "FilesSort",
@@ -286,6 +600,26 @@ struct GtkGui::Impl {
             }
             g_free(fmt);
          }
+         if (gchar *v = g_key_file_get_string(kf, "Appearance", "Theme", nullptr)) {
+            look.theme = theme::canonicalId(v);
+            g_free(v);
+         }
+         if (gchar *v = g_key_file_get_string(kf, "Appearance", "DarkMode", nullptr)) {
+            look.dark = !strcmp(v, "1");
+            g_free(v);
+         }
+         if (gchar *v = g_key_file_get_string(kf, "Appearance", "Colour", nullptr)) {
+            look.colour = v;
+            g_free(v);
+         }
+         if (gchar *v = g_key_file_get_string(kf, "General", "ClipOpen", nullptr)) {
+            gtk_expander_set_expanded(GTK_EXPANDER(clipBox), !strcmp(v, "1"));
+            g_free(v);
+         }
+         if (gchar *v = g_key_file_get_string(kf, "General", "ClipExact", nullptr)) {
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(clipExact), !strcmp(v, "1"));
+            g_free(v);
+         }
          auto readSort = [&](const char *key, SortState &st, int ncols) {
             gchar *v = g_key_file_get_string(kf, "General", key, nullptr);
             auto n = parseInts(v);
@@ -301,8 +635,9 @@ struct GtkGui::Impl {
             gchar *v = g_key_file_get_string(kf, "Columns", key, nullptr);
             auto n = parseInts(v);
             g_free(v);
+            // The last column stretches to fill the list, so its width is not restored.
             if (n.size() == cols.size())
-               for (size_t i = 0; i < n.size(); ++i)
+               for (size_t i = 0; i + 1 < n.size(); ++i)
                   if (n[i] >= 30 && n[i] <= 2000)
                      gtk_tree_view_column_set_fixed_width(cols[i], n[i]);
          };
@@ -549,9 +884,7 @@ struct GtkGui::Impl {
    }
 
    void doRefresh() {
-      gtk_list_store_clear(filesStore);
-      fileEntries.clear();
-      loadExistingFiles();
+      reloadFiles();
       if (lastQuery.empty()) {
          setStatus("Downloads list refreshed. Run a search first to refresh results.");
          return;
@@ -567,8 +900,72 @@ struct GtkGui::Impl {
    void doStop() {
       searchCancel->store(true);
       jobCancel->store(true);
+      previewCancel->store(true);
+      if (audition)
+         audition->stop();
       pendingSearches = 0;
       setStatus("Stopped.");
+   }
+
+   // Audition: fetch ~30 s at low quality, then play it through the plugin's output.
+   void doPreview() {
+      if (!audition)
+         return;
+      if (fetchingPreview) {
+         previewCancel->store(true);
+         return;
+      }
+      if (audition->playing()) {
+         audition->stop();
+         updatePreviewButton();
+         return;
+      }
+      auto sel = selectedHits();
+      if (sel.empty()) {
+         setStatus("Select a result to preview first.");
+         return;
+      }
+      Tools t;
+      PathStr why;
+      if (!locateTools(t, why)) {
+         setStatus(why);
+         return;
+      }
+      double start = 0;
+      int secs = 30;
+      std::string err;
+      if (gtk_expander_get_expanded(GTK_EXPANDER(clipBox)) &&
+          !previewWindow(gtk_entry_get_text(GTK_ENTRY(clipStart)), gtk_entry_get_text(GTK_ENTRY(clipEnd)), start, secs, err)) {
+         setStatus(err);
+         return;
+      }
+      const std::string url = hits[sel[0]].url;
+      fetchingPreview = true;
+      previewCancel = std::make_shared<std::atomic<bool>>(false);
+      auto cancel = previewCancel;
+      updatePreviewButton();
+      setStatus("Fetching preview: " + hits[sel[0]].title);
+      const int rate = (int)audition->sampleRate();
+      spawn([this, t, cancel, url, start, secs, rate]() {
+         PathStr wav;
+         std::string e1;
+         int rc = previewAudio(t, url, start, secs, rate, *cancel, wav, e1);
+         Event e;
+         e.kind = Event::EvPreviewDone;
+         e.ok = rc == 0;
+         e.path = wav;
+         e.text = rc == -2 || cancel->load() ? std::string("Preview cancelled.") : e1;
+         post(std::move(e));
+      });
+   }
+
+   void updatePreviewButton() {
+      if (!btnPreview)
+         return;
+      const bool busy = fetchingPreview || (audition && audition->playing());
+      const char *want = fetchingPreview ? "Cancel preview" : busy ? "Stop preview" : "Preview";
+      if (strcmp(gtk_button_get_label(GTK_BUTTON(btnPreview)), want) != 0)
+         gtk_button_set_label(GTK_BUTTON(btnPreview), want);
    }
 
    void doDownload() {
@@ -585,6 +982,14 @@ struct GtkGui::Impl {
          setStatus(why);
          return;
       }
+      ClipSpec clip;
+      std::string clipErr;
+      if (gtk_expander_get_expanded(GTK_EXPANDER(clipBox)) &&
+          !makeClip(gtk_entry_get_text(GTK_ENTRY(clipStart)), gtk_entry_get_text(GTK_ENTRY(clipEnd)),
+                    gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(clipExact)), clip, clipErr)) {
+         setStatus(clipErr);
+         return;
+      }
       std::vector<std::string> urls;
       for (size_t i : sel)
          urls.push_back(hits[i].url);
@@ -598,14 +1003,14 @@ struct GtkGui::Impl {
 
       jobCancel = std::make_shared<std::atomic<bool>>(false);
       auto cancel = jobCancel;
-      spawn([this, t, cancel, urls, format = currentFormat()]() {
+      spawn([this, t, cancel, urls, clip, format = currentFormat()]() {
          const int total = (int)urls.size();
          int saved = 0;
          bool cancelled = false;
          std::string lastErr;
          for (int i = 0; i < total && !cancel->load(); ++i) {
             std::string path, err;
-            int rc = downloadAudio(t, urls[(size_t)i], format, *cancel,
+            int rc = downloadAudio(t, urls[(size_t)i], format, clip, *cancel,
                                    [&](double pct) {
                                       Event e;
                                       e.kind = Event::EvProgress;
@@ -663,6 +1068,104 @@ struct GtkGui::Impl {
       });
    }
 
+   // ---- look ---------------------------------------------------------------
+   static bool known(const std::vector<theme::Choice> &v, const std::string &id) {
+      for (auto &c : v)
+         if (c.id == id)
+            return true;
+      return false;
+   }
+
+   void attachLook(GtkWidget *w) {
+      if (w)
+         gtk_style_context_add_class(gtk_widget_get_style_context(w), "ytb");
+   }
+
+   // Applies the current choice at once; every widget under the window restyles.
+   void applyLook() {
+      if (!known(theme::themes(), look.theme))
+         look.theme = "bevel"; // an unknown saved id falls back, keeping the mode
+      if (!known(theme::colours(), look.colour))
+         look.colour = "default";
+      const std::string cssText = buildCss(theme::resolve(look.theme, look.dark, look.colour));
+      if (!g_css) {
+         g_css = gtk_css_provider_new();
+         gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(win), GTK_STYLE_PROVIDER(g_css),
+                                                   GTK_STYLE_PROVIDER_PRIORITY_USER);
+         g_signal_connect(g_css, "parsing-error",
+                          G_CALLBACK(+[](GtkCssProvider *, GtkCssSection *sec, GError *e, gpointer) {
+                             std::fprintf(stderr, "YtAudioBrowser: theme CSS line %u: %s\n",
+                                          gtk_css_section_get_start_line(sec) + 1, e->message);
+                          }),
+                          nullptr);
+      }
+      if (!usesCss) {
+         usesCss = true;
+         ++g_cssUsers;
+      }
+      attachLook(win);
+      GError *err = nullptr;
+      gtk_css_provider_load_from_data(g_css, cssText.c_str(), -1, &err);
+      if (err) {
+         std::fprintf(stderr, "YtAudioBrowser: theme CSS error: %s\n", err->message);
+         g_error_free(err);
+      }
+   }
+
+   void optionsMenu() {
+      GtkWidget *menu = gtk_menu_new();
+      attachLook(menu);
+
+      auto submenu = [&](const char *title, const std::vector<theme::Choice> &items, const std::string &current,
+                         bool isTheme) {
+         GtkWidget *mi = gtk_menu_item_new_with_label(title);
+         GtkWidget *sub = gtk_menu_new();
+         attachLook(sub);
+         GSList *group = nullptr;
+         for (const auto &c : items) {
+            GtkWidget *r = gtk_radio_menu_item_new_with_label(group, c.name.c_str());
+            group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(r));
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(r), c.id == current);
+            struct Ctx {
+               Impl *d;
+               std::string id;
+               bool theme;
+            };
+            auto *ctx = new Ctx{this, c.id, isTheme};
+            g_signal_connect_data(
+                r, "toggled",
+                G_CALLBACK(+[](GtkCheckMenuItem *w, gpointer p) {
+                   auto *x = static_cast<Ctx *>(p);
+                   if (!gtk_check_menu_item_get_active(w))
+                      return;
+                   (x->theme ? x->d->look.theme : x->d->look.colour) = x->id;
+                   x->d->applyLook();
+                   x->d->saveSettings();
+                }),
+                ctx, [](gpointer p, GClosure *) { delete static_cast<Ctx *>(p); }, (GConnectFlags)0);
+            gtk_menu_shell_append(GTK_MENU_SHELL(sub), r);
+         }
+         gtk_menu_item_set_submenu(GTK_MENU_ITEM(mi), sub);
+         gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+      };
+      submenu("Theme", theme::themes(), look.theme, true);
+      submenu("Color", theme::colours(), look.colour, false);
+
+      GtkWidget *dark = gtk_check_menu_item_new_with_label("Dark Mode");
+      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(dark), look.dark);
+      g_signal_connect(dark, "toggled", G_CALLBACK(+[](GtkCheckMenuItem *w, gpointer p) {
+                          auto *d = static_cast<Impl *>(p);
+                          d->look.dark = gtk_check_menu_item_get_active(w);
+                          d->applyLook();
+                          d->saveSettings();
+                       }),
+                       this);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), dark);
+      gtk_widget_show_all(menu);
+      g_signal_connect(menu, "selection-done", G_CALLBACK(gtk_widget_destroy), nullptr);
+      gtk_menu_popup_at_widget(GTK_MENU(menu), btnOptions, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, nullptr);
+   }
+
    void openUri(const std::string &uri) {
       GError *err = nullptr;
       gboolean ok = gtk_show_uri_on_window(GTK_WINDOW(win), uri.c_str(), GDK_CURRENT_TIME, &err);
@@ -673,6 +1176,62 @@ struct GtkGui::Impl {
    }
 
    void openFolder() { openUri(fileUri(downloadDir())); }
+
+   void updateFilesLabel() {
+      gtk_label_set_text(GTK_LABEL(filesLabel),
+                         ("Downloads in " + downloadDir() + " (drag a row into your DAW):").c_str());
+   }
+
+   void reloadFiles() {
+      gtk_list_store_clear(filesStore);
+      fileEntries.clear();
+      loadExistingFiles();
+      updateFilesLabel();
+   }
+
+   // Stores (or, with an empty path, clears) the chosen download folder.
+   void setDownloadFolder(const std::string &dir) {
+      const std::string f = settingsPath();
+      GKeyFile *kf = g_key_file_new();
+      g_key_file_load_from_file(kf, f.c_str(), G_KEY_FILE_NONE, nullptr);
+      if (dir.empty())
+         g_key_file_remove_key(kf, "Paths", "DownloadDir", nullptr);
+      else
+         g_key_file_set_string(kf, "Paths", "DownloadDir", dir.c_str());
+      g_key_file_save_to_file(kf, f.c_str(), nullptr);
+      g_key_file_free(kf);
+      reloadFiles();
+      setStatus(dir.empty() ? "Downloads now go to the default Music folder." : "Downloads now go to " + dir);
+   }
+
+   void chooseFolder() {
+      GtkWidget *d = gtk_file_chooser_dialog_new("Choose download folder", GTK_WINDOW(win),
+                                                 GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Cancel",
+                                                 GTK_RESPONSE_CANCEL, "_Select", GTK_RESPONSE_ACCEPT, nullptr);
+      gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(d), downloadDir().c_str());
+      if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_ACCEPT) {
+         gchar *p = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
+         if (p)
+            setDownloadFolder(p);
+         g_free(p);
+      }
+      gtk_widget_destroy(d);
+   }
+
+   void folderMenu() {
+      GtkWidget *menu = gtk_menu_new();
+      attachLook(menu);
+      auto add = [&](const char *label, void (*cb)(GtkMenuItem *, gpointer)) {
+         GtkWidget *mi = gtk_menu_item_new_with_label(label);
+         g_signal_connect(mi, "activate", G_CALLBACK(cb), this);
+         gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+      };
+      add("Choose folder...", [](GtkMenuItem *, gpointer p) { static_cast<Impl *>(p)->chooseFolder(); });
+      add("Use default folder", [](GtkMenuItem *, gpointer p) { static_cast<Impl *>(p)->setDownloadFolder(""); });
+      gtk_widget_show_all(menu);
+      g_signal_connect(menu, "selection-done", G_CALLBACK(gtk_widget_destroy), nullptr);
+      gtk_menu_popup_at_widget(GTK_MENU(menu), btnFolder, GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST, nullptr);
+   }
 
    void copySelectedLinks() {
       auto sel = selectedHits();
@@ -781,6 +1340,7 @@ struct GtkGui::Impl {
       if (!prepareMenu(view, ev))
          return;
       GtkWidget *menu = gtk_menu_new();
+      attachLook(menu);
       auto add = [&](const char *label, void (*cb)(GtkMenuItem *, gpointer)) {
          GtkWidget *mi = gtk_menu_item_new_with_label(label);
          g_signal_connect(mi, "activate", G_CALLBACK(cb), this);
@@ -862,6 +1422,22 @@ struct GtkGui::Impl {
          case Event::EvStatus:
             setStatus(e.text);
             break;
+         case Event::EvPreviewDone: {
+            fetchingPreview = false;
+            std::string perr;
+            if (e.ok && audition && audition->play(e.path, perr)) {
+               setStatus("Playing preview (" + std::to_string((int)(audition->seconds() + 0.5)) +
+                         " s) through this track's output. The track must be running.");
+            } else {
+               setStatus(e.ok ? perr : (e.text.empty() ? std::string("Preview failed.") : e.text));
+            }
+            if (!e.path.empty()) {
+               std::error_code ec;
+               fs::remove(e.path, ec);
+            }
+            updatePreviewButton();
+            break;
+         }
          }
       }
    }
@@ -879,7 +1455,7 @@ struct GtkGui::Impl {
       gtk_tree_view_column_set_fixed_width(c, width);
       gtk_tree_view_column_set_resizable(c, TRUE);
       gtk_tree_view_column_set_clickable(c, TRUE);
-      (void)expand;
+      gtk_tree_view_column_set_expand(c, expand);
       struct Ctx {
          Impl *d;
          bool files;
@@ -903,6 +1479,7 @@ struct GtkGui::Impl {
       gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
       gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(sw), GTK_SHADOW_IN);
       gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(sw), minH);
+      gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(sw), FALSE);
       gtk_container_add(GTK_CONTAINER(sw), child);
       gtk_widget_set_vexpand(sw, TRUE);
       return sw;
@@ -990,6 +1567,9 @@ struct GtkGui::Impl {
       gtk_box_pack_start(GTK_BOX(row1), btnSearch, FALSE, FALSE, 0);
       gtk_box_pack_start(GTK_BOX(row1), btnStop, FALSE, FALSE, 0);
       gtk_box_pack_start(GTK_BOX(row1), btnRefresh, FALSE, FALSE, 0);
+      btnOptions = gtk_button_new_with_label("Options \u25BE");
+      gtk_box_pack_start(GTK_BOX(row1), btnOptions, FALSE, FALSE, 0);
+      g_signal_connect(btnOptions, "clicked", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->optionsMenu(); }), this);
       gtk_box_pack_start(GTK_BOX(root), row1, FALSE, FALSE, 0);
       g_signal_connect(query, "activate", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->doSearch(); }), this);
       g_signal_connect(btnSearch, "clicked", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->doSearch(); }), this);
@@ -1022,6 +1602,28 @@ struct GtkGui::Impl {
       gtk_box_pack_end(GTK_BOX(row2), fbox, FALSE, FALSE, 0);
       gtk_box_pack_start(GTK_BOX(root), row2, FALSE, FALSE, 0);
 
+      // optional clip: download only a section
+      clipBox = gtk_expander_new("Clip (download only part of a track)");
+      GtkWidget *rowClip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+      gtk_widget_set_margin_top(rowClip, 4);
+      clipStart = gtk_entry_new();
+      clipEnd = gtk_entry_new();
+      gtk_entry_set_width_chars(GTK_ENTRY(clipStart), 9);
+      gtk_entry_set_width_chars(GTK_ENTRY(clipEnd), 9);
+      gtk_entry_set_placeholder_text(GTK_ENTRY(clipStart), "start 1:23");
+      gtk_entry_set_placeholder_text(GTK_ENTRY(clipEnd), "end 1:41");
+      clipExact = gtk_check_button_new_with_label("Exact cut");
+      gtk_widget_set_tooltip_text(clipExact, "Cut exactly at the times (slower: re-encodes around the cut). Off cuts at the nearest keyframe.");
+      gtk_widget_set_tooltip_text(clipStart, "Leave both blank to download the whole track. Examples: 83, 1:23, 1:02:03");
+      gtk_box_pack_start(GTK_BOX(rowClip), clipStart, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(rowClip), gtk_label_new("to"), FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(rowClip), clipEnd, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(rowClip), clipExact, FALSE, FALSE, 0);
+      g_signal_connect(clipExact, "toggled", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->saveSettings(); }), this);
+      gtk_container_add(GTK_CONTAINER(clipBox), rowClip);
+      g_signal_connect(clipBox, "notify::expanded", G_CALLBACK(+[](GObject *, GParamSpec *, gpointer p) { static_cast<Impl *>(p)->saveSettings(); }), this);
+      gtk_box_pack_start(GTK_BOX(root), clipBox, FALSE, FALSE, 0);
+
       // results
       resultsStore = gtk_list_store_new(R_N, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                                         G_TYPE_UINT, G_TYPE_INT);
@@ -1030,23 +1632,32 @@ struct GtkGui::Impl {
                                          GINT_TO_POINTER(c), nullptr);
       resultsView = gtk_tree_view_new_with_model(GTK_TREE_MODEL(resultsStore));
       addTextColumn(resultsView, "Site", R_SITE, 95, false, resCols, false, 0);
-      addTextColumn(resultsView, "Title", R_TITLE, 400, true, resCols, false, 1);
+      addTextColumn(resultsView, "Title", R_TITLE, 400, false, resCols, false, 1);
       addTextColumn(resultsView, "Uploader", R_UPLOADER, 160, false, resCols, false, 2);
-      addTextColumn(resultsView, "Length", R_LEN, 70, false, resCols, false, 3, true);
+      addTextColumn(resultsView, "Length", R_LEN, 70, true, resCols, false, 3, true);
       wireView(resultsView, false);
       gtk_box_pack_start(GTK_BOX(root), scrolled(resultsView, 180), TRUE, TRUE, 0);
 
       // action row
       GtkWidget *row3 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
       btnDownload = gtk_button_new_with_label("Download selected");
+      btnPreview = gtk_button_new_with_label("Preview");
+      gtk_widget_set_tooltip_text(btnPreview, "Listen to up to 30 s of the selected result (from the clip start, if set) through this plugin's output before downloading");
       GtkWidget *btnUpdate = gtk_button_new_with_label("Update yt-dlp");
       GtkWidget *btnOpen = gtk_button_new_with_label("Open folder");
+      btnFolder = gtk_button_new_with_label("Folder...");
+      gtk_widget_set_tooltip_text(btnFolder, "Choose where downloads are saved");
       progress = gtk_progress_bar_new();
       gtk_widget_set_hexpand(progress, TRUE);
       gtk_widget_set_valign(progress, GTK_ALIGN_CENTER);
       gtk_box_pack_start(GTK_BOX(row3), btnDownload, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(row3), btnPreview, FALSE, FALSE, 0);
+      gtk_widget_set_size_request(btnPreview, 112, -1);
+      g_signal_connect(btnPreview, "clicked", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->doPreview(); }), this);
       gtk_box_pack_start(GTK_BOX(row3), btnUpdate, FALSE, FALSE, 0);
       gtk_box_pack_start(GTK_BOX(row3), btnOpen, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(row3), btnFolder, FALSE, FALSE, 0);
+      g_signal_connect(btnFolder, "clicked", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->folderMenu(); }), this);
       gtk_box_pack_start(GTK_BOX(row3), progress, TRUE, TRUE, 0);
       gtk_box_pack_start(GTK_BOX(root), row3, FALSE, FALSE, 0);
       g_signal_connect(btnDownload, "clicked", G_CALLBACK(+[](GtkWidget *, gpointer p) { static_cast<Impl *>(p)->doDownload(); }), this);
@@ -1060,18 +1671,19 @@ struct GtkGui::Impl {
       gtk_box_pack_start(GTK_BOX(root), status, FALSE, FALSE, 0);
 
       // downloads
-      GtkWidget *dl = gtk_label_new("Downloads (drag a row into your DAW):");
-      gtk_label_set_xalign(GTK_LABEL(dl), 0);
-      gtk_box_pack_start(GTK_BOX(root), dl, FALSE, FALSE, 0);
+      filesLabel = gtk_label_new("");
+      gtk_label_set_xalign(GTK_LABEL(filesLabel), 0);
+      gtk_label_set_ellipsize(GTK_LABEL(filesLabel), PANGO_ELLIPSIZE_MIDDLE);
+      gtk_box_pack_start(GTK_BOX(root), filesLabel, FALSE, FALSE, 0);
       filesStore = gtk_list_store_new(F_N, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_UINT,
                                       G_TYPE_INT64, G_TYPE_INT64);
       for (int c : std::initializer_list<int>{F_NAME, F_MOD, F_SIZE, kDefaultSort})
          gtk_tree_sortable_set_sort_func(GTK_TREE_SORTABLE(filesStore), c, &Impl::filesCompare,
                                          GINT_TO_POINTER(c == F_MOD ? F_MTIME : c), nullptr);
       filesView = gtk_tree_view_new_with_model(GTK_TREE_MODEL(filesStore));
-      addTextColumn(filesView, "Name", F_NAME, 400, true, fileCols, true, 0);
+      addTextColumn(filesView, "Name", F_NAME, 400, false, fileCols, true, 0);
       addTextColumn(filesView, "Modified", F_MOD, 150, false, fileCols, true, 1);
-      addTextColumn(filesView, "Size", F_SIZE, 90, false, fileCols, true, 2, true);
+      addTextColumn(filesView, "Size", F_SIZE, 90, true, fileCols, true, 2, true);
       wireView(filesView, true);
 
       // Dragging rows out: offer the selected files as a text/uri-list.
@@ -1097,9 +1709,11 @@ struct GtkGui::Impl {
       gtk_box_pack_start(GTK_BOX(root), scrolled(filesView, 130), TRUE, TRUE, 0);
 
       loadSettings();
+      applyLook();
       applySort(false);
       applySort(true);
       loadExistingFiles();
+      updateFilesLabel();
 
       Tools t;
       PathStr why;
@@ -1111,7 +1725,10 @@ struct GtkGui::Impl {
    }
 };
 
-GtkGui::GtkGui(std::function<void()> onClosed) : d(new Impl) { d->onClosed = std::move(onClosed); }
+GtkGui::GtkGui(Audition *audition, std::function<void()> onClosed) : d(new Impl) {
+   d->audition = audition;
+   d->onClosed = std::move(onClosed);
+}
 
 GtkGui::~GtkGui() {
    if (d->win) {
@@ -1124,6 +1741,11 @@ GtkGui::~GtkGui() {
       }
       gtk_widget_destroy(d->win);
       d->win = nullptr;
+      if (d->usesCss && --g_cssUsers == 0 && g_css) {
+         gtk_style_context_remove_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(g_css));
+         g_object_unref(g_css);
+         g_css = nullptr;
+      }
       while (gtk_events_pending())
          gtk_main_iteration_do(FALSE);
    }
@@ -1165,6 +1787,8 @@ void GtkGui::hide() {
 }
 
 void GtkGui::pump() {
+   if (d->win)
+      d->updatePreviewButton();
    for (int i = 0; i < 50 && gtk_events_pending(); ++i)
       gtk_main_iteration_do(FALSE);
 }

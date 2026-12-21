@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <set>
@@ -105,8 +106,20 @@ bool locateTools(Tools &out, std::wstring &why) {
 }
 
 std::wstring downloadDir() {
-   std::wstring profile = envVar(L"USERPROFILE");
-   fs::path dir = fs::path(profile.empty() ? L"." : profile) / L"Music" / L"YtAudioBrowser";
+   fs::path dir;
+   // A folder chosen in the plugin (settings.ini [Paths] DownloadDir) wins.
+   std::wstring local = envVar(L"LOCALAPPDATA");
+   if (!local.empty()) {
+      const std::wstring ini = local + L"\\YtAudioBrowser\\settings.ini";
+      wchar_t buf[1024];
+      DWORD n = GetPrivateProfileStringW(L"Paths", L"DownloadDir", L"", buf, 1024, ini.c_str());
+      if (n)
+         dir = std::wstring(buf, n);
+   }
+   if (dir.empty()) {
+      std::wstring profile = envVar(L"USERPROFILE");
+      dir = fs::path(profile.empty() ? L"." : profile) / L"Music" / L"YtAudioBrowser";
+   }
    std::error_code ec;
    fs::create_directories(dir, ec);
    return dir.wstring();
@@ -149,7 +162,7 @@ int searchOne(const Tools &t, const std::string &siteLabel, const std::string &t
 }
 
 int downloadAudio(const Tools &t, const std::string &url, const std::wstring &format,
-                  const std::atomic<bool> &cancel, const std::function<void(double)> &onProgress,
+                  const ClipSpec &clip, const std::atomic<bool> &cancel, const std::function<void(double)> &onProgress,
                   std::wstring &outPath, std::string &lastError) {
    if (t.ffmpegDir.empty()) {
       lastError = "ffmpeg.exe not found next to yt-dlp.exe. Run scripts\\fetch-tools.ps1.";
@@ -172,7 +185,13 @@ int downloadAudio(const Tools &t, const std::string &url, const std::wstring &fo
        L"--playlist-items", L"1",
        L"-f", L"bestaudio/best", L"-x", L"--audio-format", format,
        L"--ffmpeg-location", t.ffmpegDir,
-       L"-P", dir, L"-o", L"%(title).120B [%(id)s].%(ext)s"};
+       L"-P", dir, L"-o", L"%(title).120B [%(id)s]" + widen(clip.tag) + L".%(ext)s"};
+   if (!clip.section.empty()) {
+      args.push_back(L"--download-sections");
+      args.push_back(widen(clip.section));
+      if (clip.exact)
+         args.push_back(L"--force-keyframes-at-cuts");
+   }
    if (format == L"mp3") {
       args.push_back(L"--audio-quality");
       args.push_back(L"0");
@@ -217,6 +236,70 @@ int downloadAudio(const Tools &t, const std::string &url, const std::wstring &fo
    }
    if (outPath.empty()) {
       lastError = "Download finished but the output file was not found.";
+      return 1;
+   }
+   return 0;
+}
+
+PathStr previewDir() {
+   std::wstring base = envVar(L"LOCALAPPDATA");
+   if (base.empty())
+      base = envVar(L"TEMP");
+   fs::path dir = fs::path(base) / L"YtAudioBrowser" / L"preview";
+   std::error_code ec;
+   fs::create_directories(dir, ec);
+   return dir.wstring();
+}
+
+int previewAudio(const Tools &t, const std::string &url, double startSec, int seconds, int sampleRate,
+                 const std::atomic<bool> &cancel, std::wstring &outPath, std::string &lastError) {
+   if (t.ffmpegDir.empty()) {
+      lastError = "ffmpeg.exe not found next to yt-dlp.exe. Run scripts\\fetch-tools.ps1.";
+      return -1;
+   }
+   const std::wstring dir = previewDir();
+   const std::wstring base = L"preview-" + std::to_wstring((unsigned long)GetCurrentProcessId());
+   std::error_code ec;
+   for (auto &e : fs::directory_iterator(dir, ec))
+      if (e.path().filename().wstring().rfind(base, 0) == 0)
+         fs::remove(e.path(), ec);
+
+   char sect[64];
+   std::snprintf(sect, sizeof sect, "*%.2f-%.2f", startSec, startSec + seconds);
+   std::vector<std::wstring> args = {
+       L"--no-playlist", L"--no-warnings", L"--no-colors", L"--newline", L"--windows-filenames",
+       L"--encoding", L"utf-8", L"--print", L"after_move:FILE\t%(filepath)s", L"--playlist-items", L"1",
+       L"--force-overwrites", L"-f", L"worstaudio[abr>=48]/worstaudio/bestaudio/best",
+       L"--download-sections", widen(sect), L"-x", L"--audio-format", L"wav", L"--postprocessor-args",
+       L"ExtractAudio:-ar " + std::to_wstring(sampleRate) + L" -ac 2",
+       L"--ffmpeg-location", t.ffmpegDir, L"-P", dir, L"-o", base + L".%(ext)s"};
+   if (!t.deno.empty()) {
+      args.push_back(L"--js-runtimes");
+      args.push_back(L"deno:" + t.deno);
+   }
+   args.push_back(widen(url));
+
+   std::wstring err;
+   outPath.clear();
+   int rc = runProcess(
+       t.ytdlp, args,
+       [&](const std::string &line) {
+          if (startsWith(line, "FILE\t"))
+             outPath = widen(line.substr(5));
+          else if (startsWith(line, "ERROR:"))
+             lastError = line;
+       },
+       cancel, err);
+   if (rc == -1) {
+      lastError = narrow(err);
+      return rc;
+   }
+   if (rc != 0)
+      return rc;
+   if (outPath.empty() || !fs::exists(outPath, ec))
+      outPath = (fs::path(dir) / (base + L".wav")).wstring();
+   if (!fs::exists(outPath, ec)) {
+      lastError = "Preview finished but the audio file was not found.";
       return 1;
    }
    return 0;
